@@ -478,7 +478,7 @@ class ReaderApp:
 
         # ── 字号子菜单 ──
         size_menu = tk.Menu(self.ctx_menu, tearoff=0, font=("Microsoft YaHei", 10))
-        for s in (4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 24, 28):
+        for s in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
             size_menu.add_radiobutton(
                 label=f"{s} px", variable=self.var_font_size, value=s,
                 command=self._apply_font,
