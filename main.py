@@ -1395,27 +1395,41 @@ class ReaderApp:
         self._idle_last_wheel = 0.0
 
     def _idle_on_wheel(self):
-        """每次滚动调用：累计连续滚动时长；达到门槛后进入「阅读中」并重置闲置起点"""
+        """每次滚动调用：刷新闲置计时（任何滚动都推迟隐身）
+
+        注意：闲置计时起点必须无条件刷新。曾写成「达到滚动门槛才刷新」，
+        导致断续阅读（间隔>1s 使累计清零）永远达不到门槛，计时起点一直停在
+        进入阅读模式的时刻，于是读得再勤也会在 2 分钟后隐身。
+        门槛现在只用于标记 _idle_reading，不参与隐身判定。
+        """
         if not self._reading_mode:
             return
         now = time.time()
+
+        # 隐身状态下滚动 = 明确的阅读意图 → 直接唤回
+        if self._idle_hidden:
+            self._idle_wake()
+            try:
+                self.root.attributes("-alpha", self.HOVER_ALPHA_SHOWN)
+                self._hover_visible = True
+                self._shown_at = now
+                self._sync_input_layer(True)
+            except tk.TclError:
+                pass
+
+        self._idle_epoch = now          # 无条件刷新：只要在滚就不会隐身
         gate = int(self.var_idle_gate.get())
         if gate <= 0:
-            # 不需要门槛：任意一次滚动即视为在阅读
             self._idle_reading = True
-            self._idle_epoch = now
+            self._idle_last_wheel = now
             return
         if now - self._idle_last_wheel <= self.IDLE_SCROLL_GAP_SEC:
-            # 与上次滚动间隔很短 → 累计这段间隔
             self._idle_scroll_acc += now - self._idle_last_wheel
         else:
-            # 中断太久 → 重新累计
             self._idle_scroll_acc = 0.0
         self._idle_last_wheel = now
         if self._idle_scroll_acc >= gate:
-            if not self._idle_reading:
-                self._idle_reading = True
-            self._idle_epoch = now
+            self._idle_reading = True
 
     def _idle_tick(self):
         """每秒检查一次：闲置到期且仍无滚动 → 深度隐身"""
