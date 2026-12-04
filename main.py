@@ -254,6 +254,10 @@ class ReaderApp:
     HOVER_ALPHA_HIDDEN = 0.02   # 移出时（留 0.02 便于找回）
     HIDE_DELAY_MS = 80          # 移出后延迟隐藏
     MIN_SHOWN_SEC = 0.1         # 最短显形时间，防扫过闪隐
+    # 闲置隐身：阅读模式下长时间没有滚动阅读 → 深度隐身（鼠标划过不显形）
+    IDLE_HIDE_MINUTES = 2       # 闲置多久隐身（0 = 关闭）
+    IDLE_SCROLL_GATE_SEC = 3    # 进入「阅读中」需要的累计连续滚动秒数（0 = 不需要门槛）
+    IDLE_SCROLL_GAP_SEC = 1.0   # 两次滚动间隔超过此值视为中断，累计清零
     HOVER_MARGIN = 4            # 迟滞边距（像素，物理）
     HOVER_POLL_MS = 30          # 光标轮询周期（33Hz）
     INPUT_LAYER_ALPHA = 0.01    # 输入层不透明度（再低会失去命中测试）
@@ -296,6 +300,12 @@ class ReaderApp:
         self._boss_hidden = False         # 老板键隐身中（阅读模式下 alpha 0）
         self._layer_shown = False          # 输入层当前是否已显示
         self._force_shown_until = 0.0      # 唤回后的强制显形截止时刻
+        # 闲置隐身状态
+        self._idle_hidden = False          # 是否因闲置而隐身
+        self._idle_reading = False         # 是否已达到滚动门槛（「阅读中」）
+        self._idle_scroll_acc = 0.0        # 连续滚动累计秒数
+        self._idle_last_wheel = 0.0        # 上次滚动时刻
+        self._idle_epoch = 0.0             # 闲置计时起点（进入阅读模式 / 最近一次滚动）
         self._layer_allowed = True         # 菜单/对话框期间禁止显示输入层
         self._menu_rect = None             # 右键菜单屏幕矩形（防误隐）
         self._reading_toast_shown = False # 首次进入阅读模式的教学提示
@@ -352,6 +362,8 @@ class ReaderApp:
         self.var_topmost = tk.BooleanVar(value=False)
         self.var_text_color = tk.StringVar(value="#777777")
         self.var_scroll_speed = tk.IntVar(value=75)   # 滚轮速度百分比（默认稍慢）
+        self.var_idle_minutes = tk.IntVar(value=self.IDLE_HIDE_MINUTES)  # 闲置隐身分钟数（0=关闭）
+        self.var_idle_gate = tk.IntVar(value=self.IDLE_SCROLL_GATE_SEC)  # 滚动门槛秒数（0=不需要）
         self.var_status = tk.StringVar(value="就绪 — 右键打开菜单 | 输入网址或打开TXT")
         self.var_url = tk.StringVar()
         self.var_page_info = tk.StringVar()
@@ -591,6 +603,35 @@ class ReaderApp:
                 command=self._on_scroll_speed_changed,
             )
         self.ctx_menu.add_cascade(label="滚轮速度", menu=speed_menu)
+
+        # ── 闲置隐身：长时间没滚动阅读 → 深度隐身（鼠标划过不显形）──
+        idle_menu = tk.Menu(self.ctx_menu, tearoff=0, font=("Microsoft YaHei", 10))
+        idle_min_menu = tk.Menu(idle_menu, tearoff=0, font=("Microsoft YaHei", 10))
+        for mins, label in (
+            (0, "关闭"),
+            (1, "1 分钟"),
+            (2, "2 分钟"),
+            (5, "5 分钟"),
+            (10, "10 分钟"),
+        ):
+            idle_min_menu.add_radiobutton(
+                label=label, variable=self.var_idle_minutes, value=mins,
+                command=self._on_idle_setting_changed,
+            )
+        idle_menu.add_cascade(label="闲置多久隐身", menu=idle_min_menu)
+        idle_gate_menu = tk.Menu(idle_menu, tearoff=0, font=("Microsoft YaHei", 10))
+        for secs, label in (
+            (0, "不需要门槛"),
+            (1, "连续滚动 1 秒"),
+            (3, "连续滚动 3 秒"),
+            (5, "连续滚动 5 秒"),
+        ):
+            idle_gate_menu.add_radiobutton(
+                label=label, variable=self.var_idle_gate, value=secs,
+                command=self._on_idle_setting_changed,
+            )
+        idle_menu.add_cascade(label="怎样算在阅读", menu=idle_gate_menu)
+        self.ctx_menu.add_cascade(label="闲置隐身", menu=idle_menu)
 
         # ── 显示/隐藏工具栏 ──
         self.ctx_menu.add_command(label="显示/隐藏工具栏", command=self._toggle_toolbar)
@@ -910,6 +951,9 @@ class ReaderApp:
         self._ensure_input_layer()
         self._sync_input_layer(True)
         self._poll_hover()
+        # 闲置计时：从进入阅读模式起算（首次给满一个周期）
+        self._idle_hidden = False
+        self._idle_reset()
 
         if not self._reading_toast_shown:
             if self._show_toast(
@@ -922,6 +966,8 @@ class ReaderApp:
         anchor = self.text.index("@0,0")
         self._reading_mode = False
         self._boss_hidden = False
+        self._idle_hidden = False
+        self._idle_reset()
         self._sync_input_layer(False)
 
         for job in (self._hover_job, self._hide_job):
@@ -1068,7 +1114,8 @@ class ReaderApp:
         if not self._reading_mode:
             return
         self._hover_job = self.root.after(self.HOVER_POLL_MS, self._poll_hover)
-        if self.root.state() == "withdrawn" or self._boss_hidden:
+        # 闲置隐身 / 老板键隐身：深度隐身，鼠标划过不显形
+        if self.root.state() == "withdrawn" or self._boss_hidden or self._idle_hidden:
             return
         if self.root.grab_current() or self._dragging or self._dialog_open:
             return  # 菜单开着 / 拖动中 / 原生对话框：保持显形
@@ -1336,6 +1383,78 @@ class ReaderApp:
     # ────────────────────────────────────
     #          老板键（窗口内 Esc）
     # ────────────────────────────────────
+    # ────────────────────────────────────
+    #       闲置隐身（长时间未滚动阅读 → 深度隐身）
+    # ────────────────────────────────────
+    def _idle_reset(self, keep_reading: bool = False):
+        """重置闲置计时。keep_reading=True 表示已处于「阅读中」，仅重置闲置起点"""
+        self._idle_epoch = time.time()
+        if not keep_reading:
+            self._idle_reading = False
+            self._idle_scroll_acc = 0.0
+        self._idle_last_wheel = 0.0
+
+    def _idle_on_wheel(self):
+        """每次滚动调用：累计连续滚动时长；达到门槛后进入「阅读中」并重置闲置起点"""
+        if not self._reading_mode:
+            return
+        now = time.time()
+        gate = int(self.var_idle_gate.get())
+        if gate <= 0:
+            # 不需要门槛：任意一次滚动即视为在阅读
+            self._idle_reading = True
+            self._idle_epoch = now
+            return
+        if now - self._idle_last_wheel <= self.IDLE_SCROLL_GAP_SEC:
+            # 与上次滚动间隔很短 → 累计这段间隔
+            self._idle_scroll_acc += now - self._idle_last_wheel
+        else:
+            # 中断太久 → 重新累计
+            self._idle_scroll_acc = 0.0
+        self._idle_last_wheel = now
+        if self._idle_scroll_acc >= gate:
+            if not self._idle_reading:
+                self._idle_reading = True
+            self._idle_epoch = now
+
+    def _idle_tick(self):
+        """每秒检查一次：闲置到期且仍无滚动 → 深度隐身"""
+        if not self._exiting:
+            try:
+                self.root.after(1000, self._idle_tick)
+            except tk.TclError:
+                pass
+        try:
+            if not self._reading_mode or self._boss_hidden or self._idle_hidden:
+                return
+            if self._dialog_open or self._dragging or self.root.grab_current():
+                return
+            minutes = int(self.var_idle_minutes.get())
+            if minutes <= 0:
+                return
+            if time.time() - self._idle_epoch >= minutes * 60:
+                self._idle_hide_now()
+        except Exception:
+            pass
+
+    def _idle_hide_now(self):
+        """闲置隐身：完全透明，悬停不再显形，仅 Esc / Ctrl+Shift+V 可唤回"""
+        self._idle_hidden = True
+        self._hover_visible = False
+        try:
+            if self._hide_job:
+                self.root.after_cancel(self._hide_job)
+                self._hide_job = None
+            self.root.attributes("-alpha", 0.0)
+            self._sync_input_layer(False)
+        except tk.TclError:
+            pass
+
+    def _idle_wake(self):
+        """从闲置隐身唤回：清状态并重新开始计门槛"""
+        self._idle_hidden = False
+        self._idle_reset()
+
     def _on_boss_key(self):
         """老板键：普通模式=整窗隐藏；阅读模式=完全透明（挂起悬停显隐）"""
         if self._hide_job:
@@ -1350,6 +1469,12 @@ class ReaderApp:
             self.root.attributes("-alpha", self.HOVER_ALPHA_SHOWN)
             self._hover_visible = True
             self._shown_at = time.time()
+        elif self._idle_hidden:
+            self._idle_wake()
+            self.root.attributes("-alpha", self.HOVER_ALPHA_SHOWN)
+            self._hover_visible = True
+            self._shown_at = time.time()
+            self._sync_input_layer(True)
         elif self._reading_mode:
             self._boss_hidden = True
             self.root.attributes("-alpha", 0.0)
@@ -1441,7 +1566,7 @@ class ReaderApp:
         try:
             if self._exiting or self.root.state() == "withdrawn":
                 return False
-            if self._reading_mode and self._boss_hidden:
+            if self._reading_mode and (self._boss_hidden or self._idle_hidden):
                 return False
             return True
         except Exception:
@@ -1470,7 +1595,7 @@ class ReaderApp:
             self._wheel_active = (
                 not self._exiting
                 and self.root.state() != "withdrawn"
-                and not (self._reading_mode and self._boss_hidden)
+                and not (self._reading_mode and (self._boss_hidden or self._idle_hidden))
             )
         except tk.TclError:
             self._wheel_active = False
@@ -1501,6 +1626,21 @@ class ReaderApp:
         self._restore_jobs = []
         self._pending_scroll = None
 
+    def _on_idle_setting_changed(self):
+        """闲置隐身设置变更：立刻重算计时起点，避免用旧设置误隐身"""
+        self._idle_reset(keep_reading=self._idle_reading)
+        mins = int(self.var_idle_minutes.get())
+        gate = int(self.var_idle_gate.get())
+        if mins <= 0:
+            self.var_status.set("闲置隐身：已关闭")
+        elif gate <= 0:
+            self.var_status.set(f"闲置隐身：{mins} 分钟没滚动就隐身")
+        else:
+            self.var_status.set(
+                f"闲置隐身：连续滚动 {gate} 秒后开始计时，{mins} 分钟没滚就隐身"
+            )
+        self._schedule_save(400)
+
     def _on_scroll_speed_changed(self):
         self.var_status.set(f"滚轮速度: {self.var_scroll_speed.get()}%")
         self._show_toast(f"滚轮速度已设为 {self.var_scroll_speed.get()}%")
@@ -1510,6 +1650,7 @@ class ReaderApp:
         """把滚轮增量落到正文（平滑滚动 + 章底续章）"""
         if not delta:
             return
+        self._idle_on_wheel()
         self._cancel_restore_jobs()
         speed = max(10, min(300, int(self.var_scroll_speed.get()))) / 100.0
         steps = (-delta / 40.0) * speed
@@ -1987,6 +2128,8 @@ class ReaderApp:
                 "opacity": int(self._opacity),
                 "topmost": bool(self.var_topmost.get()),
                 "scroll_speed": int(self.var_scroll_speed.get()),
+                "idle_minutes": int(self.var_idle_minutes.get()),
+                "idle_gate": int(self.var_idle_gate.get()),
             },
             "scroll": {"yview": 0.0, "line": "1.0"},
             "window": {"geometry": ""},
@@ -2084,6 +2227,10 @@ class ReaderApp:
                     self.var_line_spacing.set(app["line_spacing"])
                 if isinstance(app.get("scroll_speed"), int):
                     self.var_scroll_speed.set(max(10, min(300, app["scroll_speed"])))
+                if isinstance(app.get("idle_minutes"), int):
+                    self.var_idle_minutes.set(max(0, min(120, app["idle_minutes"])))
+                if isinstance(app.get("idle_gate"), int):
+                    self.var_idle_gate.set(max(0, min(30, app["idle_gate"])))
                 if isinstance(app.get("opacity"), int):
                     self._opacity = max(20, min(100, app["opacity"]))
                     self.root.attributes("-alpha", self._opacity / 100.0)
@@ -2242,6 +2389,8 @@ class ReaderApp:
                 self.root.deiconify()
             self._boss_hidden = False
             if self._reading_mode:
+                if self._idle_hidden:
+                    self._idle_wake()
                 self.root.attributes("-alpha", self.HOVER_ALPHA_SHOWN)
                 self.root.attributes("-topmost", True)
                 self._hover_visible = True
@@ -2261,6 +2410,7 @@ class ReaderApp:
         self._setup_wheel_hook()
         self._poll_activation()
         self.root.after(200, self._restore_last_session)
+        self.root.after(1000, self._idle_tick)
         self.root.after(20000, self._autosave_tick)
         self.root.mainloop()
 

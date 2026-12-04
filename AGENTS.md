@@ -42,6 +42,14 @@ python -m venv .venv
 - 无痕优先：不写日志、不弹错误框、异常静默；排障用 `MOYU_DEBUG=1` 看 stderr
 - 全局热键必须"注册与消息泵同线程"，否则 `WM_HOTKEY` 收不到
 - 透明窗口的背景点击会穿透，悬停显隐用光标位置轮询而非 `<Enter>/<Leave>`
+- 阅读模式有**三种**隐身态，语义不同别混用：
+  - 悬停隐身（`_hover_visible=False`）：鼠标移出，alpha 0.02，划回即显形
+  - 老板键隐身（`_boss_hidden=True`）：Esc 触发，alpha 0，不响应悬停
+  - 闲置隐身（`_idle_hidden=True`）：`_idle_tick` 每秒检查，到期 alpha 0，不响应悬停
+  后两者都是深度隐身，只能 Esc / Ctrl+Shift+V 唤回。新增任何「检查是否隐身」的判断，
+  必须同时覆盖 `_boss_hidden` 和 `_idle_hidden`，否则闲置隐身会被悬停逻辑误显形。
+- 闲置隐身是两级判定：连续滚动累计 ≥ `IDLE_SCROLL_GATE_SEC` 才算「阅读中」，
+  之后 `IDLE_HIDE_MINUTES` 分钟没滚动才隐身；从未达门槛则从进入阅读模式起算。
 
 ## Agent skills
 
