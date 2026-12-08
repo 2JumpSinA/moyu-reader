@@ -138,6 +138,12 @@ c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所�
     已保存的 Cookie（Chrome/Edge/Firefox/Brave/Opera 依次尝试），导入后直接抓取。
     不搬浏览器内核，只用它已经通过验证的会话。
   - 两者都用 `try: import ... except: None` 兜住，缺失时行为与之前一致。
+- **编码推断统一走 `_charset_of`**：curl_cffi 的响应**没有 `apparent_encoding`**，
+  直接用会抛 `AttributeError` 把整次抓取搞挂（实测踩过）。优先级：
+  HTTP 头 charset → 正文 meta charset → 库自带的 apparent_encoding/encoding；
+  `gb2312`/`gbk` 一律按超集 `gb18030` 解码，避免生僻字报错。
+- 测试夹具里声明的编码必须和字节一致（别让「声明 gb2312、字节是 utf-8」自相矛盾，
+  否则解码测试测的是假问题）。
 - `_set_cookie_list` / `_prune_session_cookies` 要同时兼容两种后端：
   requests 用 `resp.raw.headers.getlist`，curl_cffi 用 `resp.headers.get_list` 且没有 `.raw`；
   cookie 删除分别是 `jar.clear(domain, path, name)` 与 `cookies.delete(name, domain=, path=)`。

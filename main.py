@@ -829,12 +829,51 @@ class WebFetcher:
 
     # ── 验证码相关 ──
     @staticmethod
-    def _decode(resp) -> str:
-        charset = resp.apparent_encoding or resp.encoding or "utf-8"
+    def _charset_of(resp):
+        """推断响应编码，兼容 requests 与 curl_cffi（后者没有 apparent_encoding）"""
+        # 1) HTTP 头里的 charset。gb2312/gbk 一律按超集 gb18030 解，免得生僻字报错
         try:
-            return resp.content.decode(charset, "replace")
-        except (LookupError, TypeError):
-            return resp.content.decode("utf-8", "replace")
+            ctype = resp.headers.get("Content-Type", "") or ""
+        except Exception:
+            ctype = ""
+        m = re.search(r"charset\s*=\s*[\"']?([\w\-]+)", ctype, re.I)
+        if m:
+            name = m.group(1).strip().lower()
+            return "gb18030" if name in ("gb2312", "gbk", "gb_2312-80") else name
+        # 2) 正文开头的 meta charset
+        raw = getattr(resp, "content", b"") or b""
+        m = re.search(rb"charset\s*=\s*[\"']?([\w\-]+)", raw[:2048], re.I)
+        if m:
+            name = m.group(1).decode("ascii", "ignore").lower()
+            if name:
+                return "gb18030" if name in ("gb2312", "gbk") else name
+        # 3) 库自己的推断（只有 requests 有 apparent_encoding）
+        for attr in ("apparent_encoding", "encoding"):
+            try:
+                value = getattr(resp, attr, None)
+            except Exception:
+                value = None
+            if value:
+                return value
+        return None
+
+    @classmethod
+    def _decode(cls, resp) -> str:
+        raw = getattr(resp, "content", b"") or b""
+        for name in (cls._charset_of(resp), "utf-8", "gb18030"):
+            if not name:
+                continue
+            try:
+                return raw.decode(name)
+            except (UnicodeDecodeError, LookupError, TypeError):
+                continue
+        try:
+            guess = (chardet.detect(raw) or {}).get("encoding")
+            if guess:
+                return raw.decode(guess, "replace")
+        except Exception:
+            pass
+        return raw.decode("utf-8", "replace")
 
     @classmethod
     def _peek_content(cls, resp) -> str:
@@ -969,7 +1008,7 @@ class WebFetcher:
                     fields.append((ta["name"], ta.get_text()))
 
             charset = (form.get("accept-charset") or "").split(",")[0].strip() \
-                or resp.encoding or resp.apparent_encoding or "utf-8"
+                or cls._charset_of(resp) or "utf-8"
             try:
                 "验证".encode(charset)
             except (LookupError, UnicodeEncodeError):
