@@ -1881,6 +1881,74 @@ class BrowserBridge:
         return dom
 
     @classmethod
+    def cdp_current_url(cls):
+        try:
+            return cls.cdp_eval("location.href", timeout=8)
+        except Exception:
+            return None
+
+    @classmethod
+    def cdp_click_text(cls, text, timeout=15):
+        """在当前页面里点一个文字包含 text 的链接（比直接跳 URL 更像真人操作）。
+
+        直接 Page.navigate 打开新章节时没有 Referer，有些站点会因此重新要求验证；
+        点站点自己的「下一章」链接带着 Referer 和站内跳转流程，通常不会被拦。
+        """
+        js = (
+            "(function(){var t=%r;var as=document.getElementsByTagName('a');"
+            "for(var i=0;i<as.length;i++){var x=(as[i].innerText||as[i].textContent||'').trim();"
+            "if(x.indexOf(t)>=0){as[i].click();return as[i].href||'clicked';}}"
+            "return '';})()" % text
+        )
+        hit = cls.cdp_eval(js, timeout=timeout)
+        return hit or None
+
+    @classmethod
+    def cdp_wait_content(cls, timeout=25, min_chars=800):
+        """等页面出现足够长的正文；返回正文长度，超时返回 0"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(0.8)
+            try:
+                n = cls.cdp_eval(
+                    "(function(){var e=document.getElementById('content')"
+                    "||document.querySelector('#htmlContent')"
+                    "||document.querySelector('#nr1');"
+                    "return e?e.innerText.length:0;})()", timeout=8)
+            except Exception:
+                continue
+            if isinstance(n, int) and n >= min_chars:
+                return n
+        return 0
+
+    @classmethod
+    def cdp_is_captcha(cls):
+        """当前页面是不是验证码页"""
+        try:
+            hit = cls.cdp_eval(
+                "(document.querySelector('img[src*=getcode]')"
+                "||document.querySelector('input[name=yzm]'))?1:0", timeout=8)
+        except Exception:
+            return False
+        return bool(hit)
+
+    @classmethod
+    def cdp_bring_to_front(cls):
+        """把浏览器窗口提到最前（需要用户输验证码时用）"""
+        target = cls._page_target()
+        if target is None:
+            return False
+        try:
+            ws = _WSClient(target["webSocketDebuggerUrl"])
+            try:
+                ws.call("Page.bringToFront", {}, timeout=6)
+            finally:
+                ws.close()
+            return True
+        except Exception:
+            return False
+
+    @classmethod
     def cdp_navigate(cls, url, wait=2.0):
         """让浏览器跳到指定地址并等它加载完"""
         target = cls._page_target()
@@ -1929,7 +1997,7 @@ class BrowserBridge:
         return None
 
     @classmethod
-    def fetch_chapter(cls, url, max_pages=8):
+    def fetch_chapter(cls, url, max_pages=8, enter_via=None):
         """取一章正文，自动跟随「下一页」把分页拼起来。
 
         返回 {title, content, next_url}；页面还是要验证码时抛 RuntimeError 说明原因。
@@ -1952,13 +2020,39 @@ class BrowserBridge:
         # 优先从「已经开着的浏览器」里读：用户可能刚在里面过了验证码，会话就在那儿
         live = cls.is_running()
 
-        def grab(target_url):
-            if live:
-                cls.cdp_navigate(target_url)
-                return cls.cdp_dom()
-            return cls.dump_dom(target_url)
+        def need_captcha():
+            cls.cdp_bring_to_front()          # 把浏览器提到最前，方便用户直接输
+            raise RuntimeError(
+                "这一章又需要验证码了：浏览器已切到前台，请在里面的验证码框输入，"
+                "等正文显示出来后，再点一次「从浏览器取回正文」")
 
-        dom = grab(url)
+        def grab(target_url, via_click=None):
+            if not live:
+                return cls.dump_dom(target_url)
+
+            # 1) 能点站内链接就点（带 Referer、走站内跳转，最不容易被重新要求验证）
+            if via_click:
+                hit = cls.cdp_click_text(via_click)
+                if hit:
+                    time.sleep(0.8)
+                    if cls.cdp_is_captcha():
+                        need_captcha()
+                    cls.cdp_wait_content()
+                    return cls.cdp_dom()
+
+            # 2) 浏览器已经就停在这一章：直接读，别再多跳一次（重载同样可能触发验证）
+            cur = cls.cdp_current_url()
+            if cur and cur.split("#")[0] == target_url.split("#")[0] and not cls.cdp_is_captcha():
+                return cls.cdp_dom()
+
+            # 3) 最后才直接跳地址
+            cls.cdp_navigate(target_url)
+            if cls.cdp_is_captcha():
+                need_captcha()
+            cls.cdp_wait_content()
+            return cls.cdp_dom()
+
+        dom = grab(url, via_click=enter_via)
         (next_page, next_chapter), title, first = scan(dom, url)
         parts = [first]
 
@@ -1969,7 +2063,7 @@ class BrowserBridge:
                 break
             page_url = next_page
             seen.add(page_url)
-            dom = grab(page_url)
+            dom = grab(page_url, via_click="下一页")
             (next_page, nxt_chapter), _, body = scan(dom, page_url)
             parts.append(body)
             if next_chapter is None:
@@ -2702,7 +2796,7 @@ class ReaderApp:
         if getattr(self, "_browser_mode", False):
             def _do_browser():
                 try:
-                    result = BrowserBridge.fetch_chapter(url)
+                    result = BrowserBridge.fetch_chapter(url, enter_via="下一章")
                     self._ui_call(lambda: self._on_fetch_done(url, result, append=True))
                 except Exception as err:
                     msg = str(err)

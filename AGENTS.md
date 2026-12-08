@@ -159,6 +159,13 @@ c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所�
 - **调试端口绝不能扫**：这台机器上就有别的自动化工具占着 9223（另一个项目的 Edge），
   扫端口会连上、甚至劫持它的窗口。用 `--remote-debugging-port=0` 让浏览器自己选，
   再读专用配置目录里的 `DevToolsActivePort` 认领自己的那个。
+- **章节间跳转要「点链接」而不是直接跳地址**：`Page.navigate` 打开新章节没有 Referer，
+  某些站点会因此重新要求验证码（用户实测：读完一章进下一章又被要验证码）。
+  `cdp_click_text("下一章")` 走站内跳转，带 Referer 与站点自己的流程。
+- **浏览器已经停在目标页时不要再 navigate**：多余的重新加载同样可能触发验证。
+  `fetch_chapter` 先比 `cdp_current_url()`，一致就直接读 DOM（实测 0 秒返回）。
+- 遇到验证码要 `cdp_bring_to_front()` 把浏览器提到前台，并给明确提示，
+  否则用户不知道要去哪里输。
 - 分页拼接后每页的翻页条/书签按钮会重复出现，用 `WebFetcher.clean_text` 统一清掉
   （翻页词、界面提示语、纯数字水印行）。
 
