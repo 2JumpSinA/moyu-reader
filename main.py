@@ -346,6 +346,7 @@ class WebFetcher:
         sess = cls.session()
         resp = sess.get(url, timeout=15, headers=cls._NAV)
         resp.raise_for_status()
+        cls._prune_session_cookies(sess, resp)
 
         if ask_captcha is not None:
             resp = cls._get_readable(sess, url, resp, ask_captcha)
@@ -389,6 +390,7 @@ class WebFetcher:
             time.sleep(cls.LOADING_WAIT_SEC)       # 像人点一次「刷新」
             resp = sess.get(url, timeout=15, headers=cls._NAV)
             resp.raise_for_status()
+            cls._prune_session_cookies(sess, resp)
 
     @classmethod
     def _is_loading(cls, resp) -> bool:
@@ -437,8 +439,42 @@ class WebFetcher:
             resp = sess.get(page_url, timeout=15,
                             headers={**cls._RELOAD, "Referer": page_url})
             resp.raise_for_status()
-            return resp
+            cls._prune_session_cookies(sess, resp)
+            # 只有真拿到正文才算成功：拿回来还是过渡页要交回上层继续重试，
+            # 不能把它当正文返回（否则界面会显示「内容正在载入」当成一章内容）
+            if len(cls._peek_content(resp)) >= 200 or not cls._is_loading(resp):
+                return resp
         return None
+
+    @staticmethod
+    def _prune_session_cookies(sess, resp):
+        """只保留最新下发的 ASPSESSIONID*，删掉其余同名族的旧 Cookie。
+
+        这类站点背后常有多台后端，每个后端用自己的会话实例名（ASPSESSIONIDXXXXXXXX）。
+        请求里同时带多个旧会话 ID 时，服务器可能取到已失效的那个而新建会话，
+        于是每次请求都是新会话，验证码校验和握手标记都存不住。
+        """
+        try:
+            set_cookie = resp.raw.headers.getlist("Set-Cookie") if resp.raw else []
+        except Exception:
+            return
+        newest = None
+        for c in set_cookie:
+            name = c.split("=", 1)[0].strip()
+            if name.upper().startswith("ASPSESSIONID") and "=" in c:
+                newest = name
+        if not newest:
+            return
+        try:
+            jar = sess.cookies
+            for c in list(jar):
+                if c.name.upper().startswith("ASPSESSIONID") and c.name != newest:
+                    try:
+                        jar.clear(c.domain, c.path, c.name)
+                    except KeyError:
+                        pass
+        except Exception:
+            pass
 
     @classmethod
     def _pass_ajax_gate(cls, sess, page_url, page_resp, js):
@@ -583,6 +619,7 @@ class WebFetcher:
             img_url = form["img_url"]
             try:
                 img = sess.get(img_url, headers={**cls._IMG, "Referer": url}, timeout=15)
+                cls._prune_session_cookies(sess, img)
                 data = img.content if img.ok else b""
             except requests.RequestException:
                 data = b""
@@ -596,6 +633,7 @@ class WebFetcher:
 
             page = cls._submit(sess, url, form, code)
             page.raise_for_status()
+            cls._prune_session_cookies(sess, page)
             if len(cls._peek_content(page)) >= 200:
                 return page
             if cls._find_captcha_form(page, url) is None:
