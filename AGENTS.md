@@ -109,6 +109,14 @@ python -m venv .venv
 - **会话 Cookie 只在浏览器内存里，不落盘**：所以「关掉浏览器再用同一配置目录 headless 取」
   一定失败（实测踩过）。正确做法是**不关浏览器**，用 CDP 从活会话里读 DOM：
   `_WSClient`（手写的最小 WebSocket）+ `cdp_navigate` / `cdp_dom`。
+- **「调试端口还在」不等于「有可见窗口」**：上次遗留的进程可能没有窗口，
+  这时若按「已在运行」直接 `cdp_navigate` 而不再启动，用户点了会看到**什么都没发生**
+  （实测踩过）。所以 `open_visible` 始终真的 `Popen` 一次（Edge 会在已有实例里开新窗口）。
+  `close_visible` 用 `cdp_close`（浏览器级 `Browser.close`）+ `taskkill /F /T` 清干净。
+- **多标签时必须按地址选页面**：浏览器里可能同时开着上一章和这一章，
+  `_page_target(url_hint)` 用 `_url_hint` 匹配，选错就会读到别的章。
+- 切前台前先看 `Browser.getWindowForTarget` 的 `windowState`，`minimized` 时先
+  `Browser.setWindowBounds(windowState=normal)`，否则 bringToFront 也可能看不见。
 - **调试端口绝不能扫**：这台机器上就有别的自动化工具占着 9223（另一个项目的 Edge），
   扫端口会连上、甚至劫持它的窗口。用 `--remote-debugging-port=0` 让浏览器自己选，
   再读专用配置目录里的 `DevToolsActivePort` 认领自己的那个。

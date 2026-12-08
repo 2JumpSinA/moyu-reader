@@ -1517,6 +1517,7 @@ class BrowserBridge:
         return None
 
     _port = None                # 我们自己启动的浏览器调试端口
+    _url_hint = None            # 当前要处理的地址：多标签时靠它选对页面
 
     @classmethod
     def _port_file(cls):
@@ -1579,10 +1580,11 @@ class BrowserBridge:
         exe = cls.find_browser()
         if not exe:
             raise RuntimeError("找不到 Edge 或 Chrome")
-        if cls.is_running():
-            cls.cdp_navigate(url)
-            return exe
-        cls._port = None
+        # 注意：不能因为「调试端口还活着」就跳过启动。端口可能是上次留下的
+        # 无窗口残留进程，这时只做 cdp_navigate 用户会看到「什么都没发生」。
+        # 始终真的启动一次：Edge 会把请求交给已有实例并开一个新窗口。
+        port_before = cls._debug_port()
+        cls._port = port_before
         try:                                # 清掉上一次留下的端口文件
             os.remove(cls._port_file())
         except OSError:
@@ -1599,13 +1601,20 @@ class BrowserBridge:
             if cls._debug_port() is not None:
                 break
         if cls._debug_port() is None:
-            raise RuntimeError("浏览器调试端口没能就绪，请重试")
+            raise RuntimeError("浏览器没起来：可能是配置目录被占用，"
+                               "先点「关闭浏览器窗口」再试")
+        cls._url_hint = url
+        time.sleep(0.5)
+        cls.cdp_bring_to_front(url)          # 确保这个标签页在前台，用户能看到
         return exe
 
     # ── CDP：读活会话的 DOM ──
     @classmethod
-    def _page_target(cls):
-        """挑一个页面 tab（优先当前活动页）"""
+    def _page_target(cls, url_hint=None):
+        """挑目标页面：优先与 url_hint 地址一致的标签页，否则取第一个。
+
+        浏览器里可能开着多个标签（比如上一章和这一章），选错就会读到另一页。
+        """
         port = cls._debug_port()
         if port is None:
             return None
@@ -1614,7 +1623,18 @@ class BrowserBridge:
             items = [t for t in r.json() if t.get("type") == "page"]
         except Exception:
             return None
-        return items[0] if items else None
+        if not items:
+            return None
+        hint = (url_hint or cls._url_hint or "").split("#")[0]
+        if hint:
+            for t in items:
+                if (t.get("url") or "").split("#")[0] == hint:
+                    return t
+            base = hint.rstrip("/")
+            for t in items:
+                if (t.get("url") or "").startswith(base[:base.rfind("/") + 1]):
+                    return t
+        return items[0]
 
     @classmethod
     def cdp_eval(cls, expression, timeout=20):
@@ -1691,14 +1711,49 @@ class BrowserBridge:
         return bool(hit)
 
     @classmethod
-    def cdp_bring_to_front(cls):
-        """把浏览器窗口提到最前（需要用户输验证码时用）"""
-        target = cls._page_target()
+    def cdp_close(cls):
+        """通过浏览器级调试接口关掉自己这个浏览器（连残留的无窗口进程也能关）"""
+        port = cls._debug_port()
+        if port is None:
+            return False
+        try:
+            r = requests.get("http://127.0.0.1:%d/json/version" % port, timeout=2)
+            ws_url = r.json().get("webSocketDebuggerUrl")
+            if not ws_url:
+                return False
+            ws = _WSClient(ws_url)
+            try:
+                ws.call("Browser.close", {}, timeout=6)
+            finally:
+                ws.close()
+        except Exception:
+            return False
+        for _ in range(20):
+            time.sleep(0.25)
+            if cls._debug_port(force=True) is None:
+                break
+        return True
+
+    @classmethod
+    def cdp_bring_to_front(cls, url_hint=None):
+        """把目标标签页所在的窗口提到最前；最小化就先恢复"""
+        target = cls._page_target(url_hint)
         if target is None:
             return False
         try:
             ws = _WSClient(target["webSocketDebuggerUrl"])
             try:
+                try:
+                    info = ws.call("Browser.getWindowForTarget",
+                                   {"targetId": target["id"]}, timeout=6) or {}
+                    wid = info.get("windowId")
+                    state = (info.get("bounds") or {}).get("windowState")
+                    if wid and state == "minimized":
+                        ws.call("Browser.setWindowBounds",
+                                {"windowId": wid, "bounds": {"windowState": "normal"}},
+                                timeout=6)
+                except Exception:
+                    pass
                 ws.call("Page.bringToFront", {}, timeout=6)
             finally:
                 ws.close()
@@ -1709,7 +1764,8 @@ class BrowserBridge:
     @classmethod
     def cdp_navigate(cls, url, wait=2.0):
         """让浏览器跳到指定地址并等它加载完"""
-        target = cls._page_target()
+        cls._url_hint = url
+        target = cls._page_target(url)
         if target is None:
             raise RuntimeError("没有可用的浏览器页面")
         ws = _WSClient(target["webSocketDebuggerUrl"])
@@ -1730,21 +1786,28 @@ class BrowserBridge:
 
     @classmethod
     def close_visible(cls):
-        """关掉我们自己开的可见窗口（关掉时浏览器会把 Cookie 落盘）"""
+        """关掉我们自己那个浏览器（含没有窗口的残留进程）"""
         proc = cls._visible
         cls._visible = None
-        cls._port = None
-        if proc is None:
-            return
-        try:
-            proc.terminate()
-            proc.wait(timeout=8)
-        except Exception:
+        had_port = cls.is_running()
+        if had_port:
+            cls.cdp_close()                     # 先走调试接口，能关干净的进程
+        if proc is not None and proc.poll() is None:
             try:
-                proc.kill()
+                # /T 连子进程一起杀，避免留下占着配置目录的孤儿进程
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=15)
             except Exception:
-                pass
-        time.sleep(0.8)      # 等它把配置目录写完
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        cls._port = None
+        try:
+            os.remove(cls._port_file())         # 清掉过期端口，免得下次误判
+        except OSError:
+            pass
+        time.sleep(0.6)
 
     @staticmethod
     def find_link(soup, base_url, text):
@@ -1777,6 +1840,7 @@ class BrowserBridge:
 
         # 优先从「已经开着的浏览器」里读：用户可能刚在里面过了验证码，会话就在那儿
         live = cls.is_running()
+        cls._url_hint = url
 
         def need_captcha():
             cls.cdp_bring_to_front()          # 把浏览器提到最前，方便用户直接输
