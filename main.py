@@ -28,6 +28,7 @@ from ttkbootstrap.constants import (
 )
 from bs4 import BeautifulSoup
 import base64
+import hashlib
 import html as html_lib
 import io
 from urllib.parse import urljoin, urlparse, urlencode, unquote
@@ -287,6 +288,9 @@ class WebFetcher:
         r"|count|share|clipboard|swiper|slider|/nav|menu|foot|polyfill|rem\.js",
         re.IGNORECASE,
     )
+    # Ajax 握手：脚本里的 var c2="..."，以及 "/前缀/" + temp + "/后缀/" 的地址模板
+    _C2 = re.compile(r"""var\s+c2\s*=\s*["']([^"']*)["']""")
+    _GATE_TEMPLATE = re.compile(r"""(["'])([^"']*)\1\s*\+\s*temp\s*\+\s*(["'])([^"']*)\3""")
     _JS_STR = re.compile(r"""(["'])((?:\\.|(?!\1)[^\\\n])*)\1""", re.S)
     _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff]")
 
@@ -347,7 +351,7 @@ class WebFetcher:
 
     @classmethod
     def _get_readable(cls, sess, url, resp, ask_captcha):
-        """拿到可读的正文页；中途该验证就验证，该刷新就刷新"""
+        """拿到可读的正文页；中途该验证就验证，该握手就握手，该刷新就刷新"""
         retries = 0
         while True:
             if len(cls._peek_content(resp)) >= 200:
@@ -361,7 +365,9 @@ class WebFetcher:
             # 先跟着它取，取不到再按站点说的刷新
             src = cls._find_loader_script(resp, url)
             if src:
-                followed = cls._follow_loader_script(sess, url, src)
+                # 每次都允许握手：刷新后的过渡页带的是新的 c2，
+                # 浏览器 reload 后也是拿新 c2 重新算一遍。次数由 LOADING_RETRIES 兜底。
+                followed = cls._follow_loader_script(sess, url, src, resp)
                 if followed is not None:
                     return followed
             if retries >= cls.LOADING_RETRIES:
@@ -397,14 +403,60 @@ class WebFetcher:
         return None
 
     @classmethod
-    def _follow_loader_script(cls, sess, page_url, src):
-        """取回载入正文的脚本并抽出正文；抽不出返回 None（诊断日志里留有脚本原文）"""
+    def _follow_loader_script(cls, sess, page_url, src, page_resp=None, allow_gate=True):
+        """跟着载入正文的脚本取正文。两种形态都支持：
+
+        - 脚本里直接写着正文 → 抠字符串（_extract_from_loader_js）
+        - 脚本是个 Ajax 握手 → 走完握手，再重新请求页面（_pass_ajax_gate）
+        都取不到返回 None（脚本原文会留在诊断日志里）。
+        """
         js_resp = sess.get(src, headers={**cls._SCRIPT, "Referer": page_url}, timeout=15)
         js_resp.raise_for_status()
-        html_text = cls._extract_from_loader_js(cls._decode(js_resp))
-        if html_text is None:
-            return None
-        return _HtmlResponse(html_text, page_url)
+        js = cls._decode(js_resp)
+
+        html_text = cls._extract_from_loader_js(js)
+        if html_text is not None:
+            return _HtmlResponse(html_text, page_url)
+
+        if allow_gate and page_resp is not None and cls._pass_ajax_gate(sess, page_url, page_resp, js):
+            resp = sess.get(page_url, timeout=15, headers=cls._NAV)
+            resp.raise_for_status()
+            return resp
+        return None
+
+    @classmethod
+    def _pass_ajax_gate(cls, sess, page_url, page_resp, js):
+        """走完 Ajax 握手：算 MD5 → 请求握手地址 → 响应以 ok 开头就算通过。
+
+        这类站点的过渡页正文既不在 HTML 也不在脚本里，而是要求先访问一个由
+        md5(c2) 拼出来的地址，服务器记下「这次会话已完成校验」，再重新请求页面才给正文。
+        脚本里的写法（实见）：
+            Ajax.open("GET", ajax(c2), false);   // ajax() 返回 "/前缀/" + md5 + "/后缀/"
+            响应 split(",")[0] == "ok" → location.reload(true)
+        """
+        try:
+            page_html = cls._decode(page_resp)
+        except Exception:
+            page_html = ""
+        m = cls._C2.search(page_html) or cls._C2.search(js)
+        t = cls._GATE_TEMPLATE.search(js)
+        if not m or not t:
+            return False
+        c2 = m.group(1)
+        try:
+            # c2 是十六进制 ASCII，charCodeAt 与 latin-1 字节一致
+            digest = hashlib.md5(c2.encode("latin-1", "ignore")).hexdigest()
+        except Exception:
+            return False
+        target = urljoin(page_url, t.group(2) + digest + t.group(4))
+        try:
+            r = sess.get(target, headers={**cls._SCRIPT, "Referer": page_url}, timeout=15)
+        except requests.RequestException:
+            return False
+        if r.status_code != 200:
+            return False
+        text = cls._decode(r).strip().lstrip("\ufeff")
+        return text[:2].lower() == "ok"
 
     @classmethod
     def _extract_from_loader_js(cls, js):

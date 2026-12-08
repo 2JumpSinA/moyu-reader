@@ -96,6 +96,26 @@ python -m venv .venv
 - 诊断日志还确认：验证码是被接受的（POST 响应清空了验证码 Cookie、下发两个「已验证」Cookie），
   服务器几乎每次请求都下发一个**新名字**的会话 Cookie。
 
+### 载入器的第二种形态：Ajax + MD5 握手（实见，书仔中文）
+
+诊断日志里 `2318567360.js`（6191 字节）里**没有正文**，而是一个 MD5 + Ajax 协议：
+
+```js
+Ajax.open("GET", ajax(c2), false);          // ajax() = "/8fa64cf70ef8d455/" + md5(c2) + "2318567360/"
+Ajax.send(null);
+// 响应 split(",")[0] == "ok" → window.location.reload(true)
+```
+
+c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所以完整流程是：
+**取过渡页 → 取脚本 → md5(c2) 拼地址请求一次 → 得到 ok → 重新请求页面才给正文**。
+这就是「刷新多少次都只有空壳」的原因——少了这次握手。
+
+- 实现：`_pass_ajax_gate`（解析 `_C2` / `_GATE_TEMPLATE`，md5 后用 `_SCRIPT` 头带 Referer 请求）。
+- **每次刷新后的过渡页 c2 都是新的**，所以允许每次页面加载都重新握手；
+  次数由 `LOADING_RETRIES` 兜底，不会死循环。
+- 用旧日志里的 c2 实测握手地址返回 404——c2 与 Cookie 会话绑定，**必须用当次会话的 c2**，
+  也就是说这一步只能由「有验证码的真实会话」验证，离线无法构造。
+
 ## 抓取失败不能丢书源
 
 `_on_fetch` 曾在抓取前就 `is_web_mode = True; txt_book = None`，抓取失败后保存下来的 `book` 是空的
