@@ -1832,9 +1832,7 @@ class BrowserBridge:
             body_soup = BeautifulSoup(dom, "lxml")
             if WebFetcher._find_captcha_form(
                     type("R", (), {"content": dom.encode("utf-8"), "headers": {}})(), page_url):
-                raise RuntimeError(
-                    "浏览器里还是验证码页：请在打开的浏览器窗口里输入验证码，"
-                    "等正文显示出来后，再点一次「从浏览器取回正文」（不要关那个浏览器）")
+                need_captcha()          # 按「浏览器开着/没开」给不同的提示
             title = WebFetcher._extract_title(body_soup)
             return nexts, title, WebFetcher._extract_content(body_soup)
 
@@ -1843,10 +1841,14 @@ class BrowserBridge:
         cls._url_hint = url
 
         def need_captcha():
-            cls.cdp_bring_to_front()          # 把浏览器提到最前，方便用户直接输
+            if live:
+                cls.cdp_bring_to_front()      # 把浏览器提到最前，方便用户直接输
+                raise RuntimeError(
+                    "这一章又需要验证码了：浏览器已切到前台，请在里面的验证码框输入，"
+                    "等正文显示出来后，再点一次「从浏览器取回正文」")
             raise RuntimeError(
-                "这一章又需要验证码了：浏览器已切到前台，请在里面的验证码框输入，"
-                "等正文显示出来后，再点一次「从浏览器取回正文」")
+                "浏览器没开着，验证状态已经失效。请点「浏览器取正文 → 在浏览器里打开本章」，"
+                "在里面过完验证码，再点「从浏览器取回正文」")
 
         def grab(target_url, via_click=None):
             if not live:
@@ -2616,6 +2618,18 @@ class ReaderApp:
         url = self.next_url
 
         if getattr(self, "_browser_mode", False):
+            if not BrowserBridge.is_running():
+                # 浏览器被关掉了：验证状态随内存一起没了，只能重开一章让用户过验证码
+                def _reopen():
+                    try:
+                        BrowserBridge.open_visible(url)
+                        self._ui_call(lambda: self._on_browser_reopen(url))
+                    except Exception as err:
+                        msg = str(err)
+                        self._ui_call(lambda: self._on_fetch_error(msg))
+                threading.Thread(target=_reopen, daemon=True).start()
+                return
+
             def _do_browser():
                 try:
                     result = BrowserBridge.fetch_chapter(url, enter_via="下一章")
@@ -2660,6 +2674,11 @@ class ReaderApp:
     def _on_auto_fetch_error(self, msg: str):
         self._auto_loading = False
         self._bottom_consumed = False
+        if "验证码" in msg or "浏览器" in msg:
+            # 需要用户动手的事不能只弹个小提示
+            self.var_status.set("自动续章失败：需要浏览器取正文")
+            messagebox.showinfo("续章需要浏览器", msg)
+            return
         self._show_toast(f"自动续章失败: {msg[:40]}")
 
     # ────────────────────────────────────
@@ -3676,6 +3695,19 @@ class ReaderApp:
             return
         self.var_status.set("已用浏览器打开：过完验证码/等页面出来，再点「从浏览器取回正文」")
         self._show_toast("在浏览器里过验证码，然后回来点「从浏览器取回正文」", ms=6000)
+
+    def _on_browser_reopen(self, url):
+        """浏览器被关后自动重开了下一章：明确告诉用户下一步做什么"""
+        self._auto_loading = False
+        self._bottom_consumed = False
+        self.var_status.set("浏览器已重新打开这一章：过完验证码后点「从浏览器取回正文」")
+        messagebox.showinfo(
+            "需要用浏览器接上",
+            "浏览器被关掉了，之前的验证状态已经失效（它只存在浏览器内存里）。\n\n"
+            "已经帮你重新打开下一章，请：\n"
+            "1. 在浏览器窗口里过完验证码，等正文显示出来\n"
+            "2. 回到阅读器，右键「浏览器取正文 → 从浏览器取回正文」\n\n"
+            "之后滚到章底就会继续自动接上——只要别关那个浏览器。")
 
     def _on_browser_fetch(self):
         url = self._target_url()
