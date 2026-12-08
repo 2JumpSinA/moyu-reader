@@ -137,6 +137,14 @@ c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所�
   触发点是「验证码流程失败」或「仍是过渡页」，拿到 HTML 后把其 Cookie 灌进会话，
   后续章节就能直接请求。
 
+## 打开本地网页文件（浏览器另存为）
+
+有些站点只在浏览器里给正文（验证码 / 过渡页 / 会话不保持），抓取无解。
+「打开 TXT」的对话框现在也接受 `.html/.htm`，且**支持多选**：把浏览器另存的
+分页章节一起选中，按文件名里的数字自然序拼接成一篇来读
+（`ReaderApp._open_local_pages`）。解码用 `WebFetcher.decode_bytes`
+（meta charset → utf-8 → gb18030）。
+
 ## 抓取失败不能丢书源
 
 `_on_fetch` 曾在抓取前就 `is_web_mode = True; txt_book = None`，抓取失败后保存下来的 `book` 是空的

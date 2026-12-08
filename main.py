@@ -921,6 +921,23 @@ class WebFetcher:
                 return value
         return None
 
+    @staticmethod
+    def decode_bytes(raw: bytes) -> str:
+        """解码一段网页字节：按 meta charset → utf-8 → gb18030 依次尝试"""
+        names = []
+        m = re.search(rb"charset\s*=\s*[\"']?([\w\-]+)", (raw or b"")[:2048], re.I)
+        if m:
+            n = m.group(1).decode("ascii", "ignore").lower()
+            if n:
+                names.append("gb18030" if n in ("gb2312", "gbk") else n)
+        names += ["utf-8", "gb18030"]
+        for name in names:
+            try:
+                return raw.decode(name)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return raw.decode("utf-8", "replace")
+
     @classmethod
     def _decode(cls, resp) -> str:
         raw = getattr(resp, "content", b"") or b""
@@ -1173,20 +1190,40 @@ class WebFetcher:
             seen.add(key)
             score, txt = cls._block_score(el)
             if score > 0:
-                scored.append((score, len(txt), txt))
+                scored.append((score, len(txt), txt, el))
 
         best = ""
         if scored:
             top_score = max(s[0] for s in scored)
             top_len = max(s[1] for s in scored)
-            # 在「文字几乎一样多、分数也接近」的候选里取最短的：
-            # 最外层容器通常多包一圈导航，越往里越干净
             pool = [s for s in scored if s[1] >= top_len * 0.9 and s[0] >= top_score * 0.9]
             if not pool:
-                # 最高分候选与最长候选不是同一个时可能筛空：退回分数最高的那个
                 pool = [max(scored, key=lambda s: s[0])]
             pool.sort(key=lambda s: s[1])
-            best = pool[0][2]
+            chosen = pool[0]
+
+            # 再往更深层收敛：外层容器常把面包屑/导航一起框进来。
+            # 只要内层元素保留了大半正文，就换用它（重复几轮直到不能再深）
+            for _ in range(6):
+                cur_score, cur_len, cur_txt, cur_el = chosen
+                deeper = None
+                for cand in scored:
+                    if cand is chosen:
+                        continue
+                    el = cand[3]
+                    if el is cur_el:
+                        continue
+                    try:
+                        inside = (el is not cur_el and cur_el in el.parents)
+                    except Exception:
+                        inside = False
+                    if inside and cand[1] >= cur_len * 0.8:
+                        if deeper is None or cand[1] < deeper[1]:
+                            deeper = cand
+                if deeper is None:
+                    break
+                chosen = deeper
+            best = chosen[2]
 
         if len(best) < 200:
             p_text = "\n".join(
@@ -3478,14 +3515,23 @@ class ReaderApp:
     def _on_open_txt(self):
         self._dialog_open = True
         try:
-            filepath = filedialog.askopenfilename(
-                title="打开文档",
-                filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")],
+            paths = filedialog.askopenfilenames(
+                title="打开文档（网页文件可多选，按文件名顺序拼接，适合分页章节）",
+                filetypes=[("文本与网页", "*.txt *.html *.htm"),
+                           ("文本文件", "*.txt"),
+                           ("网页文件", "*.html *.htm"),
+                           ("所有文件", "*.*")],
             )
         finally:
             self._dialog_open = False
-        if not filepath:
+        paths = list(paths or [])
+        if not paths:
             return
+        web_paths = [p for p in paths if p.lower().endswith((".html", ".htm"))]
+        if web_paths:
+            self._open_local_pages(web_paths)
+            return
+        filepath = paths[0]
         try:
             self.txt_book = TxtBook(filepath)
             self.is_web_mode = False
@@ -3497,6 +3543,42 @@ class ReaderApp:
             )
         except Exception as e:
             messagebox.showerror("打开失败", f"无法读取文件：\n{e}")
+
+    def _open_local_pages(self, paths):
+        """打开浏览器另存的网页文件（可多个），合并成一篇来读。
+
+        用途：有些站点必须在浏览器里才给正文（验证码 / 过渡页 / 会话不保持），
+        那就用浏览器另存为，再交给阅读器——照样能透明悬浮、隐身、调字体。
+        """
+        try:
+            # 按文件名里的数字自然排序，保证分页顺序（如 -2 在 -3 之前）
+            paths = sorted(paths, key=lambda p: [
+                int(t) if t.isdigit() else t.lower()
+                for t in re.split(r"(\d+)", os.path.basename(p))])
+            titles, parts = [], []
+            for path in paths:
+                raw = open(path, "rb").read()
+                soup = BeautifulSoup(WebFetcher.decode_bytes(raw), "lxml")
+                for tag in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
+                    tag.decompose()
+                titles.append(WebFetcher._extract_title(soup))
+                parts.append(WebFetcher._extract_content(soup))
+
+            title = next((t for t in titles if t and t != "未知标题"), "本地网页")
+            content = "\n".join(p for p in parts if p)
+            self.txt_book = None
+            self.is_web_mode = True
+            self.next_url = None
+            self.history.clear()
+            self.current_url = ""
+            self.var_url.set("")
+            self._display(title, content)
+            self.var_page_info.set("")
+            self.var_status.set("已打开 %d 个网页文件: %s（%d 字）" % (
+                len(paths), os.path.basename(paths[0]), len(content)))
+            self._schedule_save(600)
+        except Exception as e:
+            messagebox.showerror("打开失败", f"无法读取网页文件：\n{e}")
 
     def _show_txt_page(self):
         if not self.txt_book:
