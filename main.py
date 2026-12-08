@@ -197,6 +197,82 @@ class _HtmlResponse:
         pass
 
 
+class CookiePasteDialog:
+    """粘贴浏览器 Cookie 的小窗。
+
+    比读浏览器 Cookie 库可靠：不受浏览器的加密保护限制，也不需要管理员权限。
+    """
+
+    def __init__(self, master, host, on_done):
+        self.host = host
+        self._on_done = on_done
+        self._finished = False
+
+        win = self.win = tk.Toplevel(master)
+        win.title("粘贴浏览器 Cookie")
+        win.configure(bg="#FFFFFF")
+        win.attributes("-topmost", True)
+        try:
+            win.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+        try:
+            win.attributes("-transparentcolor", "")
+        except tk.TclError:
+            pass
+
+        tk.Label(
+            win, bg="#FFFFFF", fg="#333333", justify="left", anchor="w",
+            font=("Microsoft YaHei", 9),
+            text=("把浏览器里这个网站的 Cookie 粘贴到下面（站点：%s）\n"
+                  "取法：在能正常阅读的浏览器里按 F12 → Network（网络）→ 刷新页面\n"
+                  "→ 点第一条请求 → 复制 Request Headers 里的 Cookie 那一整行。" % host),
+        ).pack(padx=16, pady=(12, 8), fill="x")
+
+        self.text = tk.Text(win, width=64, height=6, font=("Consolas", 9),
+                            wrap="char", bd=1, relief="solid")
+        self.text.pack(padx=16, fill="both", expand=True)
+
+        btns = tk.Frame(win, bg="#FFFFFF")
+        btns.pack(pady=12)
+        tk.Button(btns, text="确定", command=self._ok, width=8, cursor="hand2",
+                  bg="#3B82F6", fg="#FFFFFF", activebackground="#2563EB",
+                  activeforeground="#FFFFFF", bd=0, pady=4,
+                  font=("Microsoft YaHei", 9)).pack(side="left", padx=4)
+        tk.Button(btns, text="取消", command=self._cancel, width=8, cursor="hand2",
+                  bg="#EEEEEE", fg="#333333", activebackground="#E0E0E0", bd=0,
+                  pady=4, font=("Microsoft YaHei", 9)).pack(side="left", padx=4)
+
+        win.bind("<Escape>", lambda _e: self._cancel())
+        win.protocol("WM_DELETE_WINDOW", self._cancel)
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_width()) // 2
+        y = int(win.winfo_screenheight() * 0.3)
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.lift()
+        try:
+            win.focus_force()
+            self.text.focus_set()
+        except tk.TclError:
+            pass
+
+    def _ok(self):
+        self._finish(self.text.get("1.0", "end"))
+
+    def _cancel(self):
+        self._finish(None)
+
+    def _finish(self, value):
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        self._on_done(value)
+
+
 class _PruneMixin:
     """每个响应后自动修剪重复的会话 Cookie。
 
@@ -503,6 +579,47 @@ class WebFetcher:
                 return got
         return []
 
+    # ── Cookie 解析与应用（粘贴浏览器 Cookie 用）──
+    @staticmethod
+    def parse_cookie_header(text: str):
+        """把浏览器里复制的 Cookie 解析成 [(name, value)]。
+
+        支持三种常见形态：`a=1; b=2`、带 `Cookie:` 前缀的一行、
+        以及从开发者工具整段复制的请求头（自动挑出 Cookie 那一行）。
+        """
+        if not text:
+            return []
+        text = text.strip()
+        m = re.search(r"(?im)^[\s]*cookie\s*:\s*(.+)$", text)
+        if m:
+            text = m.group(1)
+        text = text.strip().strip('"').strip("'")
+        if text.lower().startswith("cookie:"):
+            text = text.split(":", 1)[1]
+        pairs = []
+        for part in text.split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            name, value = part.split("=", 1)
+            name, value = name.strip(), value.strip()
+            if name:
+                pairs.append((name, value))
+        return pairs
+
+    @classmethod
+    def apply_cookies(cls, pairs, host: str) -> int:
+        """把 (name, value) 列表写进会话，返回写入条数"""
+        sess = cls.session()
+        n = 0
+        for name, value in pairs:
+            try:
+                sess.cookies.set(name, value, domain=host, path="/")
+                n += 1
+            except Exception:
+                pass
+        return n
+
     # ── 从本机浏览器导入 Cookie ──
     @staticmethod
     def import_browser_cookies(host: str):
@@ -517,19 +634,27 @@ class WebFetcher:
             raise RuntimeError("还没有网址，无法确定要导入哪个站点的 Cookie")
         sess = WebFetcher.session()
         tried = []
+        # Cookie 可能按 www.xxx.com / .xxx.com / xxx.com 三种写法存，挨个试
+        base = host[4:] if host.startswith("www.") else host
+        domains = [host, "." + base, base]
         for label, attr in (("Chrome", "chrome"), ("Edge", "edge"), ("Firefox", "firefox"),
                             ("Brave", "brave"), ("Opera", "opera")):
             fn = getattr(browser_cookie3, attr, None)
             if fn is None:
                 continue
-            try:
-                jar = fn(domain_name=host)
-                items = list(jar)
-            except Exception as err:
-                tried.append("%s 读不到（%s）" % (label, str(err)[:40]))
-                continue
+            items = []
+            err_text = ""
+            for dom in domains:
+                try:
+                    items = list(fn(domain_name=dom))
+                except Exception as err:
+                    err_text = str(err)[:60]
+                    items = []
+                    continue
+                if items:
+                    break
             if not items:
-                tried.append("%s 里没有该站的 Cookie" % label)
+                tried.append("%s：%s" % (label, err_text or "没有该站的 Cookie"))
                 continue
             n = 0
             for c in items:
@@ -1453,6 +1578,10 @@ class ReaderApp:
         self.ctx_menu.add_command(
             label="从浏览器导入 Cookie（解决验证码）",
             command=self._on_import_cookies,
+        )
+        self.ctx_menu.add_command(
+            label="粘贴浏览器 Cookie（导入失败时用这个）",
+            command=self._on_paste_cookies,
         )
 
         # ── 滚轮速度 ──
@@ -2824,6 +2953,39 @@ class ReaderApp:
                 self._ui_call(lambda: self._on_cookies_imported(0, "", msg))
 
         threading.Thread(target=_do, daemon=True).start()
+
+    def _on_paste_cookies(self):
+        """弹出粘贴框，把浏览器里复制的 Cookie 写进会话"""
+        url = (self.current_url or self.var_url.get() or "").strip()
+        if not url:
+            self._show_toast("先在网址栏填上网址")
+            return
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        host = urlparse(url).netloc
+        if not host:
+            self._show_toast("网址解析不出域名")
+            return
+
+        self._dialog_open = True
+        self._sync_input_layer(False)
+        try:
+            CookiePasteDialog(self.root, host, on_done=lambda v: self._on_cookies_pasted(v, host))
+        except tk.TclError:
+            self._dialog_open = False
+
+    def _on_cookies_pasted(self, text, host: str):
+        self._dialog_open = False
+        if text is None:
+            self.var_status.set("已取消粘贴 Cookie")
+            return
+        pairs = WebFetcher.parse_cookie_header(text)
+        if not pairs:
+            self._show_toast("没识别到 Cookie，请确认复制的是 Cookie 那一行", ms=5000)
+            return
+        n = WebFetcher.apply_cookies(pairs, host)
+        self.var_status.set("已粘贴 %d 个 Cookie，请重新点「抓取」" % n)
+        self._show_toast("已粘贴 %d 个 Cookie，现在点「抓取」" % n, ms=5000)
 
     def _on_cookies_imported(self, count: int, browser: str, err: str):
         if err:
