@@ -28,8 +28,9 @@ from ttkbootstrap.constants import (
 )
 from bs4 import BeautifulSoup
 import base64
+import html as html_lib
 import io
-from urllib.parse import urljoin, urlparse, urlencode
+from urllib.parse import urljoin, urlparse, urlencode, unquote
 
 
 
@@ -170,6 +171,21 @@ class CaptchaDialog:
         self._on_done(code)
 
 
+class _HtmlResponse:
+    """把从脚本里取出的正文包装成 Response 的样子，走和普通页面一样的解析"""
+
+    def __init__(self, html_text, url):
+        self.content = html_text.encode("utf-8")
+        self.encoding = "utf-8"
+        self.apparent_encoding = "utf-8"
+        self.url = url
+        self.status_code = 200
+        self.ok = True
+
+    def raise_for_status(self):
+        pass
+
+
 class _HttpLogSession(requests.Session):
     """诊断专用：设了环境变量 MOYU_DEBUG_HTTP=<文件> 才会创建。
 
@@ -207,7 +223,11 @@ class _HttpLogSession(requests.Session):
             "set_cookie": resp.raw.headers.getlist("Set-Cookie") if resp.raw else [],
             "sent": sent,
             "cookie_names": cookie_names,
-            "body": WebFetcher._decode(resp)[:30000],
+            "content_type": (resp.headers.get("Content-Type", "")
+                             if getattr(resp, "headers", None) is not None else ""),
+            "body": WebFetcher._decode(resp)[
+                :(120000 if "javascript" in str(getattr(resp, "headers", {}).get("Content-Type", ""))
+                  else 30000)],
         }
         with open(self._log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -256,6 +276,19 @@ class WebFetcher:
     LOADING_RETRIES = 4            # 过渡页最多重试几次
     LOADING_WAIT_SEC = 1.2         # 每次重试前等多久（像人点刷新）
     LOADING_GIVEUP = "站点一直返回「内容正在载入」过渡页，请稍后重试"
+    _SCRIPT = {        # 页面里加载脚本
+        "Accept": "*/*", "Sec-Fetch-Dest": "script", "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    # 明显是通用库 / 统计脚本的，不会是载入正文的那一个
+    _LIB_JS = re.compile(
+        r"jquery|bootstrap|layui|layer\.js|vue|react|angular|common|global|base\.js"
+        r"|util|head\.js|analytics|gtag|hm\.baidu|cnzz|baidu|push\.js|advert|/ads?\b"
+        r"|count|share|clipboard|swiper|slider|/nav|menu|foot|polyfill|rem\.js",
+        re.IGNORECASE,
+    )
+    _JS_STR = re.compile(r"""(["'])((?:\\.|(?!\1)[^\\\n])*)\1""", re.S)
+    _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff]")
 
     # 验证码图片的线索（src / id / name / alt 任一命中）
     _CAPTCHA_HINT = re.compile(
@@ -324,6 +357,13 @@ class WebFetcher:
                 continue                  # 重新判定：有正文 / 过渡页 / 其它
             if not cls._is_loading(resp):
                 return resp
+            # 这种过渡页的正文不在 HTML 里，而是由页面里的一个脚本载入：
+            # 先跟着它取，取不到再按站点说的刷新
+            src = cls._find_loader_script(resp, url)
+            if src:
+                followed = cls._follow_loader_script(sess, url, src)
+                if followed is not None:
+                    return followed
             if retries >= cls.LOADING_RETRIES:
                 raise RuntimeError(cls.LOADING_GIVEUP)
             retries += 1
@@ -340,15 +380,106 @@ class WebFetcher:
         return len(text) < 400 and bool(cls._LOADING_HINT.search(text))
 
     @classmethod
-    def _retry_loading(cls, fetch):
-        """过渡页：照站点说的隔一会儿再请求几次。返回第一个不是过渡页的响应，仍是则 None"""
-        for _ in range(cls.LOADING_RETRIES):
-            time.sleep(cls.LOADING_WAIT_SEC)
-            resp = fetch()
-            resp.raise_for_status()
-            if not cls._is_loading(resp):
-                return resp
+    def _find_loader_script(cls, resp, base_url):
+        """过渡页里负责载入正文的脚本地址；不像就返回 None"""
+        if len(cls._peek_content(resp)) >= 200:
+            return None
+        soup = BeautifulSoup(cls._decode(resp), "lxml")
+        text = soup.get_text(" ", strip=True)
+        if len(text) > 400 or not cls._LOADING_HINT.search(text):
+            return None
+        host = urlparse(base_url).netloc
+        for tag in soup.find_all("script", src=True):
+            src = urljoin(base_url, tag["src"].strip())
+            parts = urlparse(src)
+            if parts.netloc == host and not cls._LIB_JS.search(parts.path):
+                return src
         return None
+
+    @classmethod
+    def _follow_loader_script(cls, sess, page_url, src):
+        """取回载入正文的脚本并抽出正文；抽不出返回 None（诊断日志里留有脚本原文）"""
+        js_resp = sess.get(src, headers={**cls._SCRIPT, "Referer": page_url}, timeout=15)
+        js_resp.raise_for_status()
+        html_text = cls._extract_from_loader_js(cls._decode(js_resp))
+        if html_text is None:
+            return None
+        return _HtmlResponse(html_text, page_url)
+
+    @classmethod
+    def _extract_from_loader_js(cls, js):
+        """从载入正文的脚本里把正文 HTML 抠出来。
+
+        不执行脚本：只认字符串字面量和常见转义（反斜杠转义、%uXXXX、%XX、HTML 实体）。
+        认不出来返回 None，不猜。
+        """
+        parts = [cls._js_unescape(m.group(2)) for m in cls._JS_STR.finditer(js)]
+        parts = [p for p in parts if len(p) >= 80]
+        if not parts:
+            return None
+        text = "\n".join(parts)
+        text = cls._percent_decode(text)
+        text = html_lib.unescape(text)
+        visible = BeautifulSoup(text, "lxml").get_text(" ", strip=True)
+        if len(visible) < 200 or cls._cjk_count(visible) < len(visible) * 0.3:
+            return None
+        return text
+
+    @staticmethod
+    def _percent_decode(text):
+        """解码 %uXXXX（JS unescape 的格式）和 %XX。
+
+        Python 的 urllib.parse.unquote 不认 %uXXXX（实测解完原样不变），所以自己解；
+        解出非法码点时原样保留。
+        """
+        def repl(m):
+            code = m.group(1) or m.group(2)
+            try:
+                return chr(int(code, 16))
+            except (ValueError, OverflowError):
+                return m.group(0)
+
+        return re.sub(r"%u([0-9A-Fa-f]{4})|%([0-9A-Fa-f]{2})", repl, text)
+
+    @staticmethod
+    def _js_unescape(literal):
+        """还原 JS 字符串字面量里的转义（\\n \\r \\t \\xNN \\uNNNN \\u{NNNN} 等）"""
+        simple = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+
+        def repl(m):
+            e = m.group(1)          # 反斜杠后面的那一段
+            c = e[0]
+            if c == "x":
+                try:
+                    return chr(int(e[1:], 16))
+                except ValueError:
+                    return e
+            if c == "u":
+                try:
+                    return chr(int(e[1:].strip("{}"), 16))
+                except ValueError:
+                    return e
+            return simple.get(c, c)
+
+        return re.sub(r"\\(x[0-9a-fA-F]{2}|u\{?[0-9a-fA-F]{1,6}\}?|[\s\S])", repl, literal)
+
+        def repl(m):
+            e = m.group(1)
+            c = e[1]
+            try:
+                if c == "x":
+                    return chr(int(e[2:], 16))
+                if c == "u":
+                    return chr(int(e[2:].strip("{}"), 16))
+            except ValueError:
+                return e
+            return simple.get(c, c)
+
+        return re.sub(r"\\(x[0-9a-fA-F]{2}|u\{?[0-9a-fA-F]{1,6}\}?|\r\n|[\s\S])", repl, literal)
+
+    @staticmethod
+    def _cjk_count(text):
+        return len(WebFetcher._CJK.findall(text))
 
     # ── 验证码相关 ──
     @staticmethod
@@ -400,21 +531,7 @@ class WebFetcher:
             if len(cls._peek_content(page)) >= 200:
                 return page
             if cls._find_captcha_form(page, url) is None:
-                if not cls._is_loading(page):
-                    return page        # 验证码页已经没有了（正文短是另一回事）
-                # 验证通过了却给过渡页：浏览器里点「刷新」就是把表单原样再提交
-                page = cls._retry_loading(lambda: cls._submit(sess, url, form, code))
-                if page is None:
-                    raise RuntimeError(cls.LOADING_GIVEUP)
-                if len(cls._peek_content(page)) >= 200:
-                    return page
-                if cls._find_captcha_form(page, url) is not None:
-                    # 重新提交被判成验证码错误（验证码可能是一次性的）：
-                    # 先用普通请求试一次，会话若已验证通过就能直接拿到正文，不必再麻烦用户输一遍
-                    page = sess.get(url, timeout=15, headers=cls._NAV)
-                    page.raise_for_status()
-                    return page
-                return page            # 仍是过渡页以外的情况
+                return page            # 验证码页已经没有了：有正文、过渡页或别的，交给 _get_readable 判定
             page = None
             message = "验证码不对，已换了一张，请重新输入"
         raise RuntimeError("验证码连续错误，请重新抓取")
@@ -2379,8 +2496,8 @@ class ReaderApp:
         if self._fetching or self._auto_loading:
             return
 
-        self.is_web_mode = True
-        self.txt_book = None
+        # 书源先不动：抓取失败时不能把正在读的书丢掉（否则保存下来的 book 是空的）。
+        # 真正切换成网页模式放到 _on_fetch_done 里，抓成功才切。
         self._fetching = True
         self.btn_fetch.config(state=tk.DISABLED)
         self.var_status.set(f"正在抓取: {url} ...")
@@ -2412,6 +2529,11 @@ class ReaderApp:
             self.var_status.set(f"已续章: {result['title']}")
             self._schedule_save(600)
             return
+
+        # 抓成功了才真正切成网页模式（_on_fetch 不再提前清空书源，避免抓取失败丢书）
+        self.is_web_mode = True
+        self.txt_book = None
+        self.history = []
 
         self.current_url = url
         self.next_url = result.get("next_url")

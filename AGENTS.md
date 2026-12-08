@@ -75,6 +75,36 @@ python -m venv .venv
 - `MOYU_DEV_DRYRUN=1`：启动器只验证链路，不关实例、不启动阅读器（零副作用），用来自测 bat。
 - 两个未确认的点（等诊断数据）：验证通过后是整个会话放行还是每章都要验证；过渡页为什么出现。
 
+## 过渡页的真实形态（诊断日志确认）
+
+诊断日志（2026-12-08，书仔中文）确认：那个 555 字节的「内容正在载入……请刷新几次即可」**不是**普通的
+加载提示，而是一个 **JS 载入器**——正文不在 HTML 里，浏览器靠页面里的
+`<script src="/nnxswnn/xxx.js?随机数">` 把正文载入：
+
+```html
+<div>内容正在载入……如果超过5秒没显示，请刷新几次即可</div>
+<div onClick="location.reload();">刷新</div>
+<script>var c2="1dd3fab46de1f80e";</script>
+<script type="text/javascript" src="/nnxswnn/2318567360.js?9171259"></script>
+```
+
+- 所以「照站点说的刷新几次」对阅读器**没用**（刷新多少次都是同一个空壳）；「请刷新几次」是给浏览器用户看的。
+- 处理：`_find_loader_script` 找出这个脚本（跳过 jquery / head.js 等通用库）→ `_follow_loader_script`
+  取回并用 `_extract_from_loader_js` 抠出正文（**不执行 JS**，只认字符串字面量 + 常见转义：
+  反斜杠转义、`\uXXXX`、`%uXXXX`、`%XX`、HTML 实体）；认不出就退回「刷新」，仍不行抛 `LOADING_GIVEUP`。
+- 注意 Python 的 `urllib.parse.unquote` **不认 `%uXXXX`**（实测解完原样不变），要用 `_percent_decode` 自己解。
+- 诊断日志还确认：验证码是被接受的（POST 响应清空了验证码 Cookie、下发两个「已验证」Cookie），
+  服务器几乎每次请求都下发一个**新名字**的会话 Cookie。
+
+## 抓取失败不能丢书源
+
+`_on_fetch` 曾在抓取前就 `is_web_mode = True; txt_book = None`，抓取失败后保存下来的 `book` 是空的
+（实测 `settings.json` 里 `book: {}`，下次启动无从恢复）。现在改成**抓成功才切**：
+`_on_fetch` 不动书源，`_on_fetch_done` 的非追加分支里才切。续章分支只读 `next_url`，不需要改。
+
+测试注意：`_on_fetch_error` 会弹**模态** `messagebox.showerror`，测试窗口 `withdraw()` 后没人点就永远卡住，
+要用后台线程 `FindWindowW("#32770", "抓取失败")` + `WM_COMMAND(IDOK)` 关掉它。
+
 ## 约定
 
 - 单文件应用（`main.py`），不引入额外运行时依赖；唯一例外是验证码图片解码用的 Pillow
