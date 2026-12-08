@@ -187,7 +187,20 @@ class _HtmlResponse:
         pass
 
 
-class _HttpLogSession(requests.Session):
+class _Session(requests.Session):
+    """所有请求共用的会话：每个响应后自动修剪重复的会话 Cookie。
+
+    修剪必须覆盖每一个响应（页面 / 验证码图 / 脚本 / 握手 / reload），
+    漏掉任何一个，旧会话 ID 就会累积，服务器取到失效的那个就会新建会话。
+    """
+
+    def request(self, method, url, **kwargs):
+        resp = super().request(method, url, **kwargs)
+        WebFetcher._prune_session_cookies(self, resp)
+        return resp
+
+
+class _HttpLogSession(_Session):
     """诊断专用：设了环境变量 MOYU_DEBUG_HTTP=<文件> 才会创建。
 
     把每个请求 / 响应追加写成一行 JSON，用来事后分析验证码流程哪里不对。
@@ -199,7 +212,7 @@ class _HttpLogSession(requests.Session):
         self._log_path = log_path
 
     def request(self, method, url, **kwargs):
-        resp = super().request(method, url, **kwargs)
+        resp = super().request(method, url, **kwargs)      # 父类已修剪会话 Cookie
         try:
             self._log(method, url, resp)
         except Exception:
@@ -330,7 +343,7 @@ class WebFetcher:
         """
         if cls._session is None:
             log_path = os.environ.get("MOYU_DEBUG_HTTP")
-            cls._session = _HttpLogSession(log_path) if log_path else requests.Session()
+            cls._session = _HttpLogSession(log_path) if log_path else _Session()
             cls._session.headers.update(cls.HEADERS)
             # 有的站点背后是多台服务器、靠连接粘滞来保持会话：
             # 限制成一条连接，避免握手和随后的 reload 落到不同后端
