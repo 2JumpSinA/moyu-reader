@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import re
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -1584,6 +1585,159 @@ class BookRules:
                 "next_url": next_url, "via_rule": rule.get("name") or "未命名"}
 
 
+class BrowserBridge:
+    """借用系统浏览器的渲染能力取正文（等价 Android 上搜书大师用 WebView 的思路）。
+
+    阅读器自己不背浏览器内核：
+      - 可见窗口：让用户在真实浏览器里过验证码 / 等页面加载
+      - headless 模式：--dump-dom 拿「JS 执行之后」的 DOM
+    两者共用同一个专用配置目录，Cookie 会一直留着，所以验证码通常只需过一次。
+    """
+
+    PROFILE_DIRNAME = "browser-profile"
+
+    # 常见安装位置，按顺序找
+    CANDIDATES = (
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"D:\Chromium\chrome-win\chrome.exe",
+    )
+
+    _visible = None          # 可见窗口的 Popen
+
+    @classmethod
+    def profile_dir(cls):
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        path = os.path.join(base, "moyu-reader", cls.PROFILE_DIRNAME)
+        try:
+            os.makedirs(path, exist_ok=True)
+        except Exception:
+            pass
+        return path
+
+    @classmethod
+    def find_browser(cls):
+        """找系统里的 Edge / Chrome，找不到返回 None"""
+        import shutil
+        for path in cls.CANDIDATES:
+            if os.path.exists(path):
+                return path
+        for name in ("msedge", "chrome", "chrome.exe", "msedge.exe"):
+            hit = shutil.which(name)
+            if hit:
+                return hit
+        return None
+
+    @classmethod
+    def open_visible(cls, url):
+        """用可见浏览器打开（用户在这里输验证码 / 等加载）"""
+        exe = cls.find_browser()
+        if not exe:
+            raise RuntimeError("找不到 Edge 或 Chrome")
+        cls.close_visible()
+        cls._visible = subprocess.Popen(
+            [exe, "--user-data-dir=" + cls.profile_dir(), "--no-first-run",
+             "--no-default-browser-check", url],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return exe
+
+    @classmethod
+    def close_visible(cls):
+        """关掉我们自己开的可见窗口（关掉时浏览器会把 Cookie 落盘）"""
+        proc = cls._visible
+        cls._visible = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=8)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        time.sleep(0.8)      # 等它把配置目录写完
+
+    @staticmethod
+    def find_link(soup, base_url, text):
+        """按链接文字找绝对地址；找不到返回 None"""
+        for a in soup.find_all("a", href=True):
+            if text in a.get_text(strip=True):
+                return urljoin(base_url, a["href"].strip())
+        return None
+
+    @classmethod
+    def fetch_chapter(cls, url, max_pages=8):
+        """取一章正文，自动跟随「下一页」把分页拼起来。
+
+        返回 {title, content, next_url}；页面还是要验证码时抛 RuntimeError 说明原因。
+        """
+        def scan(dom, page_url):
+            """取链接和正文要分开解析：提取正文会把「下一页/下一章」当导航删掉，
+            之后再从同一份 soup 里找链接就找不到了。"""
+            links_soup = BeautifulSoup(dom, "lxml")
+            nexts = (cls.find_link(links_soup, page_url, "下一页"),
+                     cls.find_link(links_soup, page_url, "下一章"))
+            body_soup = BeautifulSoup(dom, "lxml")
+            if WebFetcher._find_captcha_form(
+                    type("R", (), {"content": dom.encode("utf-8"), "headers": {}})(), page_url):
+                raise RuntimeError("浏览器里还没过验证码：先用「在浏览器里打开本章」过完再取")
+            title = WebFetcher._extract_title(body_soup)
+            return nexts, title, WebFetcher._extract_content(body_soup)
+
+        dom = cls.dump_dom(url)
+        (next_page, next_chapter), title, first = scan(dom, url)
+        parts = [first]
+
+        # 分页：这一章常被拆成 1-2-3…，逐页取回拼起来
+        seen = {url}
+        for _ in range(max_pages - 1):
+            if not next_page or next_page in seen:
+                break
+            page_url = next_page
+            seen.add(page_url)
+            dom = cls.dump_dom(page_url)
+            (next_page, nxt_chapter), _, body = scan(dom, page_url)
+            parts.append(body)
+            if next_chapter is None:
+                next_chapter = nxt_chapter
+
+        content = "\n".join(p for p in parts if p)
+        if len(content) < 100:
+            raise RuntimeError("浏览器取回的内容太短，可能页面还在加载或需要验证")
+        return {"title": title, "content": content, "next_url": next_chapter,
+                "via_browser": True}
+
+    @classmethod
+    def dump_dom(cls, url, budget_ms=15000, timeout=90):
+        """headless 打开并返回 JS 执行后的 DOM"""
+        exe = cls.find_browser()
+        if not exe:
+            raise RuntimeError("找不到 Edge 或 Chrome")
+        # 注意：headless 默认 UA 含 HeadlessChrome，很多站点直接重置连接（实测 ERR_CONNECTION_RESET）
+        cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run",
+               "--no-default-browser-check", "--hide-scrollbars",
+               "--user-data-dir=" + cls.profile_dir(),
+               "--user-agent=" + WebFetcher.HEADERS["User-Agent"],
+               "--lang=zh-CN",
+               "--virtual-time-budget=%d" % int(budget_ms),
+               "--dump-dom", url]
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        raw = proc.stdout or b""
+        if len(raw) < 50:
+            err = (proc.stderr or b"")[-300:].decode("utf-8", "replace")
+            raise RuntimeError("浏览器没返回内容%s" % (("：" + err.strip()) if err.strip() else ""))
+        for enc in ("utf-8", "gb18030"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", "replace")
+
+
 class ReaderApp:
     # 默认配置
     DEFAULT_FONT_FAMILY = "Microsoft YaHei"
@@ -1667,6 +1821,7 @@ class ReaderApp:
         self._bottom_visible = True       # 翻页栏+状态栏是否可见
         self._height_locked = None        # 锁定的高度（None = 不锁）
         self._mainloop_running = False    # 事件循环是否已在跑（决定跨线程回调怎么送）
+        self._browser_mode = False        # 当前内容是「浏览器取回的」，续章也走浏览器
         self._opacity = 100
         self._drag_x = 0
         self._drag_y = 0
@@ -1990,6 +2145,16 @@ class ReaderApp:
                               command=self._on_set_flare)
         self.ctx_menu.add_cascade(label="书源规则", menu=rule_menu)
 
+        # ── 浏览器取正文（等价手机上用 WebView 的思路，但不打包内核）──
+        browser_menu = tk.Menu(self.ctx_menu, tearoff=0, font=("Microsoft YaHei", 10))
+        browser_menu.add_command(label="在浏览器里打开本章（过验证码用）",
+                                 command=self._on_browser_open)
+        browser_menu.add_command(label="从浏览器取回正文",
+                                 command=self._on_browser_fetch)
+        browser_menu.add_command(label="关闭浏览器窗口",
+                                 command=lambda: BrowserBridge.close_visible())
+        self.ctx_menu.add_cascade(label="浏览器取正文", menu=browser_menu)
+
         # ── 滚轮速度 ──
         speed_menu = tk.Menu(self.ctx_menu, tearoff=0, font=("Microsoft YaHei", 10))
         for pct, label in (
@@ -2263,6 +2428,17 @@ class ReaderApp:
         self._bottom_consumed = True
         self._auto_loading = True
         url = self.next_url
+
+        if getattr(self, "_browser_mode", False):
+            def _do_browser():
+                try:
+                    result = BrowserBridge.fetch_chapter(url)
+                    self._ui_call(lambda: self._on_fetch_done(url, result, append=True))
+                except Exception as err:
+                    msg = str(err)
+                    self._ui_call(lambda: self._on_fetch_error(msg))
+            threading.Thread(target=_do_browser, daemon=True).start()
+            return
 
         def _do():
             try:
@@ -3332,6 +3508,64 @@ class ReaderApp:
             except Exception:
                 pass
 
+    def _target_url(self):
+        """当前要处理的网址（网页模式的当前地址，或网址栏里填的）"""
+        url = (self.current_url or self.var_url.get() or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        return url
+
+    def _on_browser_open(self):
+        url = self._target_url()
+        if not url:
+            self._show_toast("先在网址栏填上网址")
+            return
+        try:
+            BrowserBridge.open_visible(url)
+        except Exception as e:
+            self._show_toast("打不开浏览器：" + str(e)[:50], ms=6000)
+            return
+        self.var_status.set("已用浏览器打开：过完验证码/等页面出来，再点「从浏览器取回正文」")
+        self._show_toast("在浏览器里过验证码，然后回来点「从浏览器取回正文」", ms=6000)
+
+    def _on_browser_fetch(self):
+        url = self._target_url()
+        if not url:
+            self._show_toast("先在网址栏填上网址")
+            return
+        self.var_status.set("正在用浏览器取正文…")
+        self._show_toast("正在取…（首次可能要几秒）", ms=4000)
+
+        def _do():
+            try:
+                BrowserBridge.close_visible()      # 先关可见窗口，让 Cookie 落盘
+                result = BrowserBridge.fetch_chapter(url)
+                self._ui_call(lambda: self._on_browser_done(url, result, None))
+            except Exception as err:
+                msg = str(err)
+                self._ui_call(lambda: self._on_browser_done(url, None, msg))
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _on_browser_done(self, url, result, err):
+        if err:
+            self.var_status.set("浏览器取正文失败")
+            self._show_toast("取正文失败：" + err[:70], ms=8000)
+            return
+        self.is_web_mode = True
+        self.txt_book = None
+        self.history.clear()
+        self.current_url = url
+        self.var_url.set(url)
+        self.next_url = result.get("next_url")
+        self._browser_mode = True          # 续章也走浏览器
+        self._display(result["title"], result["content"])
+        self.var_page_info.set("")
+        self.btn_prev.config(state=tk.NORMAL if self.history else tk.DISABLED)
+        self.btn_next.config(state=tk.NORMAL if self.next_url else tk.DISABLED)
+        self.var_status.set("已用浏览器取回: %s（%d 字）" % (result["title"], len(result["content"])))
+        self._schedule_save(600)
+
     def _on_open_rules(self):
         """打开规则文件（不存在就先写一份带示例的模板）"""
         path = BookRules.ensure_file()
@@ -3442,6 +3676,7 @@ class ReaderApp:
         if self._fetching or self._auto_loading:
             return
 
+        self._browser_mode = False        # 手动抓取时退出浏览器模式
         # 书源先不动：抓取失败时不能把正在读的书丢掉（否则保存下来的 book 是空的）。
         # 真正切换成网页模式放到 _on_fetch_done 里，抓成功才切。
         self._fetching = True

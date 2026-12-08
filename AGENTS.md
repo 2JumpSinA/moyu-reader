@@ -137,6 +137,23 @@ c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所�
   触发点是「验证码流程失败」或「仍是过渡页」，拿到 HTML 后把其 Cookie 灌进会话，
   后续章节就能直接请求。
 
+## 浏览器取正文（`BrowserBridge`，等价手机上用 WebView 的思路）
+
+阅读器自己不背浏览器内核，借用系统 Edge/Chrome：
+- `open_visible(url)`：开可见窗口，让用户在**真实浏览器**里过验证码 / 等页面出来
+- `dump_dom(url)`：`--headless=new --dump-dom` 取「JS 执行之后」的 DOM
+- 两者共用 `%APPDATA%\moyu-reader\browser-profile` 专用配置目录，Cookie 会留着，
+  所以验证码通常只需过一次；之后续章也能自动走浏览器
+- `fetch_chapter(url)`：取一章并自动跟随「下一页」把分页拼起来（最多 8 页）
+
+踩过的坑（务必保留）：
+- **headless 默认 UA 含 `HeadlessChrome`**，很多站点直接 `ERR_CONNECTION_RESET`。
+  `dump_dom` 必须显式传正常 UA（实测：加 UA 后 yjcard 从 0 字节变成 23KB）。
+- `--dump-dom` 输出少于 50 字节视为失败（会带 stderr 末尾说明原因）。
+- **提取正文会把「下一页/下一章」当导航删掉**，所以 `fetch_chapter` 里链接和正文
+  必须**分开解析**：先用一份 soup 找链接，再用另一份 soup 提取正文。
+- 页面仍是验证码页时给明确指引，不要让用户对着「内容太短」猜。
+
 ## 打开本地网页文件（浏览器另存为）
 
 有些站点只在浏览器里给正文（验证码 / 过渡页 / 会话不保持），抓取无解。
