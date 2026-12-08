@@ -10,4 +10,8 @@ dependencies = [
     "lxml>=6.0.2",
     "requests>=2.32.5",
     "ttkbootstrap>=1.20.2",
+    # 可选：伪装浏览器 TLS/JA3 指纹，绕过只看指纹的 WAF；缺失时退回 requests
+    "curl_cffi>=0.11",
+    # 可选：从本机浏览器导入已通过的 Cookie；缺失时该菜单项给出提示
+    "browser_cookie3>=0.19",
 ]

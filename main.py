@@ -20,6 +20,16 @@ from tkinter import colorchooser, filedialog, messagebox
 
 import chardet
 import requests
+
+# 可选依赖：装了就用，没装自动退回纯 requests，不影响其它功能
+try:
+    from curl_cffi import requests as cffi_requests      # 可伪装 TLS/JA3 + HTTP/2 指纹
+except Exception:
+    cffi_requests = None
+try:
+    import browser_cookie3                                # 读取本机浏览器已保存的 Cookie
+except Exception:
+    browser_cookie3 = None
 import ttkbootstrap as ttk
 from ttkbootstrap.constants import (
     PRIMARY, INFO,
@@ -187,8 +197,8 @@ class _HtmlResponse:
         pass
 
 
-class _Session(requests.Session):
-    """所有请求共用的会话：每个响应后自动修剪重复的会话 Cookie。
+class _PruneMixin:
+    """每个响应后自动修剪重复的会话 Cookie。
 
     修剪必须覆盖每一个响应（页面 / 验证码图 / 脚本 / 握手 / reload），
     漏掉任何一个，旧会话 ID 就会累积，服务器取到失效的那个就会新建会话。
@@ -196,8 +206,27 @@ class _Session(requests.Session):
 
     def request(self, method, url, **kwargs):
         resp = super().request(method, url, **kwargs)
-        WebFetcher._prune_session_cookies(self, resp)
+        try:
+            WebFetcher._prune_session_cookies(self, resp)
+        except Exception:
+            pass
         return resp
+
+
+if cffi_requests is not None:
+    class _Session(_PruneMixin, cffi_requests.Session):
+        """用 curl_cffi 的会话：TLS/JA3 与 HTTP/2 指纹和真实 Chrome 一致。
+
+        很多站点的 WAF 只看这个就能分辨「不是浏览器」，然后每次给一个新会话，
+        导致验证码和校验状态永远存不住。
+        """
+
+        def __init__(self, **kwargs):
+            kwargs.setdefault("impersonate", "chrome")
+            super().__init__(**kwargs)
+else:
+    class _Session(_PruneMixin, requests.Session):
+        """没装 curl_cffi 时的退路：普通 requests 会话"""
 
 
 class _HttpLogSession(_Session):
@@ -234,7 +263,7 @@ class _HttpLogSession(_Session):
             "kind": ("captcha" if WebFetcher._find_captcha_form(resp, url) else
                      "loading" if WebFetcher._is_loading(resp) else
                      "content" if len(WebFetcher._peek_content(resp)) >= 200 else "other"),
-            "set_cookie": resp.raw.headers.getlist("Set-Cookie") if resp.raw else [],
+            "set_cookie": WebFetcher._set_cookie_list(resp),
             "sent": sent,
             "cookie_names": cookie_names,
             "conn": (resp.headers.get("Connection", "")
@@ -343,12 +372,13 @@ class WebFetcher:
             log_path = os.environ.get("MOYU_DEBUG_HTTP")
             cls._session = _HttpLogSession(log_path) if log_path else _Session()
             cls._session.headers.update(cls.HEADERS)
-            # 有的站点背后是多台服务器、靠连接粘滞来保持会话：
-            # 限制成一条连接，避免握手和随后的 reload 落到不同后端
-            adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=1,
-                                                    max_retries=0)
-            cls._session.mount("https://", adapter)
-            cls._session.mount("http://", adapter)
+            if cffi_requests is None:
+                # 有的站点背后是多台服务器、靠连接粘滞来保持会话：
+                # 限制成一条连接，避免握手和随后的 reload 落到不同后端
+                adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=1,
+                                                        max_retries=0)
+                cls._session.mount("https://", adapter)
+                cls._session.mount("http://", adapter)
         return cls._session
 
     @classmethod
@@ -458,6 +488,64 @@ class WebFetcher:
         return None
 
     @staticmethod
+    def _set_cookie_list(resp):
+        """取响应的 Set-Cookie 列表，兼容 requests / curl_cffi 两种后端"""
+        for getter in (
+            lambda: resp.raw.headers.getlist("Set-Cookie"),
+            lambda: resp.headers.get_list("set-cookie"),
+            lambda: resp.headers.getlist("Set-Cookie"),
+        ):
+            try:
+                got = getter()
+            except Exception:
+                continue
+            if got:
+                return got
+        return []
+
+    # ── 从本机浏览器导入 Cookie ──
+    @staticmethod
+    def import_browser_cookies(host: str):
+        """把本机浏览器里该域名已保存的 Cookie 导入会话。
+
+        适合「浏览器里已经通过验证」的情形：不搬浏览器内核，只读它的 Cookie 库。
+        返回 (数量, 浏览器名)；读不到则抛异常。
+        """
+        if browser_cookie3 is None:
+            raise RuntimeError("未安装 browser_cookie3")
+        if not host:
+            raise RuntimeError("还没有网址，无法确定要导入哪个站点的 Cookie")
+        sess = WebFetcher.session()
+        tried = []
+        for label, attr in (("Chrome", "chrome"), ("Edge", "edge"), ("Firefox", "firefox"),
+                            ("Brave", "brave"), ("Opera", "opera")):
+            fn = getattr(browser_cookie3, attr, None)
+            if fn is None:
+                continue
+            try:
+                jar = fn(domain_name=host)
+                items = list(jar)
+            except Exception as err:
+                tried.append("%s 读不到（%s）" % (label, str(err)[:40]))
+                continue
+            if not items:
+                tried.append("%s 里没有该站的 Cookie" % label)
+                continue
+            n = 0
+            for c in items:
+                try:
+                    sess.cookies.set(c.name, c.value,
+                                     domain=c.domain or host,
+                                     path=c.path or "/")
+                    n += 1
+                except Exception:
+                    pass
+            if n:
+                return n, label
+            tried.append("%s 导入失败" % label)
+        raise RuntimeError("；".join(tried[:3]) or "没有找到可用的浏览器 Cookie")
+
+    @staticmethod
     def _prune_session_cookies(sess, resp):
         """只保留最新下发的 ASPSESSIONID*，删掉其余同名族的旧 Cookie。
 
@@ -465,9 +553,20 @@ class WebFetcher:
         请求里同时带多个旧会话 ID 时，服务器可能取到已失效的那个而新建会话，
         于是每次请求都是新会话，验证码校验和握手标记都存不住。
         """
-        try:
-            set_cookie = resp.raw.headers.getlist("Set-Cookie") if resp.raw else []
-        except Exception:
+        set_cookie = []
+        for getter in (
+            lambda: resp.raw.headers.getlist("Set-Cookie"),          # urllib3
+            lambda: resp.headers.get_list("set-cookie"),             # curl_cffi
+            lambda: resp.headers.getlist("Set-Cookie"),              # urllib3 HTTPHeaderDict
+        ):
+            try:
+                got = getter()
+            except Exception:
+                continue
+            if got:
+                set_cookie = got
+                break
+        if not set_cookie:
             return
         newest = None
         for c in set_cookie:
@@ -477,12 +576,19 @@ class WebFetcher:
         if not newest:
             return
         try:
-            jar = sess.cookies
-            for c in list(jar):
-                if c.name.upper().startswith("ASPSESSIONID") and c.name != newest:
+            store = sess.cookies
+            # curl_cffi 的 Cookies 迭代出的是名字，真正的 Cookie 对象在 .jar 里
+            holder = getattr(store, "jar", store)
+            for c in list(holder):
+                name = getattr(c, "name", c)
+                if not str(name).upper().startswith("ASPSESSIONID") or name == newest:
+                    continue
+                try:
+                    store.delete(name, domain=c.domain, path=c.path)     # curl_cffi
+                except Exception:
                     try:
-                        jar.clear(c.domain, c.path, c.name)
-                    except KeyError:
+                        store.clear(c.domain, c.path, name)              # requests
+                    except Exception:
                         pass
         except Exception:
             pass
@@ -1038,6 +1144,7 @@ class ReaderApp:
         self._toolbar_visible = True      # 顶栏是否可见
         self._bottom_visible = True       # 翻页栏+状态栏是否可见
         self._height_locked = None        # 锁定的高度（None = 不锁）
+        self._mainloop_running = False    # 事件循环是否已在跑（决定跨线程回调怎么送）
         self._opacity = 100
         self._drag_x = 0
         self._drag_y = 0
@@ -1340,6 +1447,13 @@ class ReaderApp:
         # ── 章节导航（小窗口下按钮可能被收起，用菜单兜底）──
         self.ctx_menu.add_command(label="上一章", command=self._goto_prev_chapter)
         self.ctx_menu.add_command(label="下一章", command=self._goto_next_chapter)
+
+        # ── 借用浏览器已通过的会话（不搬浏览器内核，只读它的 Cookie）──
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(
+            label="从浏览器导入 Cookie（解决验证码）",
+            command=self._on_import_cookies,
+        )
 
         # ── 滚轮速度 ──
         speed_menu = tk.Menu(self.ctx_menu, tearoff=0, font=("Microsoft YaHei", 10))
@@ -2663,6 +2777,62 @@ class ReaderApp:
         done.wait()
         return result["code"]
 
+    def _ui_call(self, fn):
+        """把回调送到主线程。
+
+        注意：从工作线程调 root.after 注册的回调，在事件循环没跑时既不执行、也不报错，
+        所以不能只靠 try/except 兜底——必须先判断事件循环是否在跑。
+        """
+        if not getattr(self, "_mainloop_running", False):
+            try:
+                fn()
+            except Exception:
+                pass
+            return
+        try:
+            self.root.after(0, fn)
+        except (RuntimeError, tk.TclError):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _on_import_cookies(self):
+        """把本机浏览器里该站已保存的 Cookie 导入会话。
+
+        适用于「浏览器里已经通过验证」的站点：不搬浏览器内核，只读它的 Cookie 库，
+        导入后直接点抓取即可，不必再输验证码。
+        """
+        url = (self.current_url or self.var_url.get() or "").strip()
+        if not url:
+            self._show_toast("先在网址栏填上网址，再导入 Cookie")
+            return
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        host = urlparse(url).netloc
+        if not host:
+            self._show_toast("网址解析不出域名")
+            return
+        self.var_status.set("正在从浏览器读取 Cookie…")
+
+        def _do():
+            try:
+                n, browser = WebFetcher.import_browser_cookies(host)
+                self._ui_call(lambda: self._on_cookies_imported(n, browser, ""))
+            except Exception as err:
+                msg = str(err)
+                self._ui_call(lambda: self._on_cookies_imported(0, "", msg))
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _on_cookies_imported(self, count: int, browser: str, err: str):
+        if err:
+            self.var_status.set("导入 Cookie 失败")
+            self._show_toast("导入失败：" + err[:60], ms=6000)
+            return
+        self.var_status.set("已从 %s 导入 %d 个 Cookie，请重新点「抓取」" % (browser, count))
+        self._show_toast("已从 %s 导入 %d 个 Cookie，现在点「抓取」" % (browser, count), ms=6000)
+
     def _on_fetch(self):
         url = self.var_url.get().strip()
         if not url:
@@ -3220,6 +3390,7 @@ class ReaderApp:
         self.root.after(200, self._restore_last_session)
         self.root.after(1000, self._idle_tick)
         self.root.after(20000, self._autosave_tick)
+        self._mainloop_running = True
         self.root.mainloop()
 
     def _force_exit(self):

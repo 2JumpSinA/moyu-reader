@@ -129,6 +129,20 @@ c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所�
 
 - 单文件应用（`main.py`），不引入额外运行时依赖；唯一例外是验证码图片解码用的 Pillow
   （`CaptchaDialog._load_photo` 内惰性导入；缺失时窗口仍可用，图片位置提示「换一张」）
+- **可选依赖**（装了就用，没装自动退回，不报错）：
+  - `curl_cffi`：会话后端，`impersonate="chrome"` 伪装 TLS/JA3 与 HTTP/2 指纹。
+    很多 WAF 只看这个就能分辨「不是浏览器」，然后每次给新会话（实测某些站点
+    每请求都换一个新 `ASPSESSIONID*`，验证码与握手状态全存不住）。
+    `session()` 里按 `cffi_requests is not None` 选择后端，`_Session` 继承它。
+  - `browser_cookie3`：右键「从浏览器导入 Cookie（解决验证码）」，读本机浏览器
+    已保存的 Cookie（Chrome/Edge/Firefox/Brave/Opera 依次尝试），导入后直接抓取。
+    不搬浏览器内核，只用它已经通过验证的会话。
+  - 两者都用 `try: import ... except: None` 兜住，缺失时行为与之前一致。
+- `_set_cookie_list` / `_prune_session_cookies` 要同时兼容两种后端：
+  requests 用 `resp.raw.headers.getlist`，curl_cffi 用 `resp.headers.get_list` 且没有 `.raw`；
+  cookie 删除分别是 `jar.clear(domain, path, name)` 与 `cookies.delete(name, domain=, path=)`。
+- 跨线程更新界面用 `ReaderApp._ui_call`：从工作线程调 `root.after` 在事件循环没跑时
+  **既不执行也不报错**，所以用 `_mainloop_running` 标记判断，没跑就直接执行。
 - 无痕优先：不写日志、不弹错误框、异常静默；排障用 `MOYU_DEBUG=1` 看 stderr
 - 全局热键必须"注册与消息泵同线程"，否则 `WM_HOTKEY` 收不到
 - 透明窗口的背景点击会穿透，悬停显隐用光标位置轮询而非 `<Enter>/<Leave>`
