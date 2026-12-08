@@ -170,6 +170,49 @@ class CaptchaDialog:
         self._on_done(code)
 
 
+class _HttpLogSession(requests.Session):
+    """诊断专用：设了环境变量 MOYU_DEBUG_HTTP=<文件> 才会创建。
+
+    把每个请求 / 响应追加写成一行 JSON，用来事后分析验证码流程哪里不对。
+    平时不创建、不写任何文件（无痕要求）。记录里不含 Cookie 的值。
+    """
+
+    def __init__(self, log_path):
+        super().__init__()
+        self._log_path = log_path
+
+    def request(self, method, url, **kwargs):
+        resp = super().request(method, url, **kwargs)
+        try:
+            self._log(method, url, resp)
+        except Exception:
+            pass
+        return resp
+
+    def _log(self, method, url, resp):
+        sent = dict(getattr(getattr(resp, "request", None), "headers", {}) or {})
+        cookie_names = sorted(
+            part.split("=", 1)[0].strip()
+            for part in sent.pop("Cookie", "").split(";") if "=" in part
+        )
+        rec = {
+            "t": time.strftime("%H:%M:%S"),
+            "method": method,
+            "url": url,
+            "status": getattr(resp, "status_code", None),
+            "bytes": len(resp.content),
+            "kind": ("captcha" if WebFetcher._find_captcha_form(resp, url) else
+                     "loading" if WebFetcher._is_loading(resp) else
+                     "content" if len(WebFetcher._peek_content(resp)) >= 200 else "other"),
+            "set_cookie": resp.raw.headers.getlist("Set-Cookie") if resp.raw else [],
+            "sent": sent,
+            "cookie_names": cookie_names,
+            "body": WebFetcher._decode(resp)[:30000],
+        }
+        with open(self._log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
 class WebFetcher:
     """抓取网页小说内容"""
 
@@ -179,8 +222,40 @@ class WebFetcher:
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
         ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                  "image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+        "sec-ch-ua": '"Not:A-Brand";v="8", "Chromium";v="120"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
     }
+    # 按请求类型补的头。有的站点会区别对待「不像浏览器」的请求，
+    # 所以地址栏打开 / 表单提交 / 取图片三种情形各自带各自的头。
+    _NAV = {           # 地址栏打开页面
+        "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none", "Sec-Fetch-User": "?1",
+    }
+    _SUBMIT = {        # 用户点按钮提交表单
+        "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin", "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
+    }
+    _IMG = {           # 页面里加载验证码图片
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Sec-Fetch-Dest": "image", "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+
+    # 「内容正在载入，请刷新几次」这类过渡页
+    _LOADING_HINT = re.compile(
+        r"正在载入|正在加载|加载中|载入中|内容加载|请稍候|请稍后"
+        r"|请刷新|刷新几次|重新加载|loading",
+        re.IGNORECASE,
+    )
+    LOADING_RETRIES = 4            # 过渡页最多重试几次
+    LOADING_WAIT_SEC = 1.2         # 每次重试前等多久（像人点刷新）
+    LOADING_GIVEUP = "站点一直返回「内容正在载入」过渡页，请稍后重试"
 
     # 验证码图片的线索（src / id / name / alt 任一命中）
     _CAPTCHA_HINT = re.compile(
@@ -210,7 +285,8 @@ class WebFetcher:
         即使过了，抓下一章时也会丢。
         """
         if cls._session is None:
-            cls._session = requests.Session()
+            log_path = os.environ.get("MOYU_DEBUG_HTTP")
+            cls._session = _HttpLogSession(log_path) if log_path else requests.Session()
             cls._session.headers.update(cls.HEADERS)
         return cls._session
 
@@ -218,23 +294,61 @@ class WebFetcher:
     def fetch(cls, url: str, ask_captcha=None) -> dict:
         """抓取章节。ask_captcha(image_bytes, message) -> 验证码 / "" 换一张 / None 取消"""
         sess = cls.session()
-        resp = sess.get(url, timeout=15)
+        resp = sess.get(url, timeout=15, headers=cls._NAV)
         resp.raise_for_status()
 
-        # 正文没抓到且页面里确实有验证码表单 → 交给用户输入。
-        # 顺序不能反：很多网站每页侧栏都带登录验证码，正文抓到了就不该弹框。
-        if ask_captcha is not None and len(cls._peek_content(resp)) < 200:
-            if cls._find_captcha_form(resp, url):
-                resp = cls._pass_captcha(sess, url, ask_captcha, page=resp)
+        if ask_captcha is not None:
+            resp = cls._get_readable(sess, url, resp, ask_captcha)
 
+        return cls._parse(resp, url)
+
+    @classmethod
+    def _parse(cls, resp, url):
         soup = BeautifulSoup(cls._decode(resp), "lxml")
         title = cls._extract_title(soup)
         content = cls._extract_content(soup)
         next_url = cls._find_next_link(soup)
         if next_url:
             next_url = urljoin(url, next_url)
-
         return {"title": title, "content": content, "next_url": next_url}
+
+    @classmethod
+    def _get_readable(cls, sess, url, resp, ask_captcha):
+        """拿到可读的正文页；中途该验证就验证，该刷新就刷新"""
+        retries = 0
+        while True:
+            if len(cls._peek_content(resp)) >= 200:
+                return resp
+            if cls._find_captcha_form(resp, url):
+                resp = cls._pass_captcha(sess, url, ask_captcha, page=resp)
+                continue                  # 重新判定：有正文 / 过渡页 / 其它
+            if not cls._is_loading(resp):
+                return resp
+            if retries >= cls.LOADING_RETRIES:
+                raise RuntimeError(cls.LOADING_GIVEUP)
+            retries += 1
+            time.sleep(cls.LOADING_WAIT_SEC)       # 像人点一次「刷新」
+            resp = sess.get(url, timeout=15, headers=cls._NAV)
+            resp.raise_for_status()
+
+    @classmethod
+    def _is_loading(cls, resp) -> bool:
+        """是不是「内容正在载入，请刷新几次」这类过渡页（只对没有正文的页面判定）"""
+        if len(cls._peek_content(resp)) >= 200:
+            return False
+        text = BeautifulSoup(cls._decode(resp), "lxml").get_text(" ", strip=True)
+        return len(text) < 400 and bool(cls._LOADING_HINT.search(text))
+
+    @classmethod
+    def _retry_loading(cls, fetch):
+        """过渡页：照站点说的隔一会儿再请求几次。返回第一个不是过渡页的响应，仍是则 None"""
+        for _ in range(cls.LOADING_RETRIES):
+            time.sleep(cls.LOADING_WAIT_SEC)
+            resp = fetch()
+            resp.raise_for_status()
+            if not cls._is_loading(resp):
+                return resp
+        return None
 
     # ── 验证码相关 ──
     @staticmethod
@@ -269,7 +383,7 @@ class WebFetcher:
 
             img_url = form["img_url"]
             try:
-                img = sess.get(img_url, headers={"Referer": url}, timeout=15)
+                img = sess.get(img_url, headers={**cls._IMG, "Referer": url}, timeout=15)
                 data = img.content if img.ok else b""
             except requests.RequestException:
                 data = b""
@@ -286,7 +400,21 @@ class WebFetcher:
             if len(cls._peek_content(page)) >= 200:
                 return page
             if cls._find_captcha_form(page, url) is None:
-                return page            # 验证码页已经没有了（正文短是另一回事）
+                if not cls._is_loading(page):
+                    return page        # 验证码页已经没有了（正文短是另一回事）
+                # 验证通过了却给过渡页：浏览器里点「刷新」就是把表单原样再提交
+                page = cls._retry_loading(lambda: cls._submit(sess, url, form, code))
+                if page is None:
+                    raise RuntimeError(cls.LOADING_GIVEUP)
+                if len(cls._peek_content(page)) >= 200:
+                    return page
+                if cls._find_captcha_form(page, url) is not None:
+                    # 重新提交被判成验证码错误（验证码可能是一次性的）：
+                    # 先用普通请求试一次，会话若已验证通过就能直接拿到正文，不必再麻烦用户输一遍
+                    page = sess.get(url, timeout=15, headers=cls._NAV)
+                    page.raise_for_status()
+                    return page
+                return page            # 仍是过渡页以外的情况
             page = None
             message = "验证码不对，已换了一张，请重新输入"
         raise RuntimeError("验证码连续错误，请重新抓取")
@@ -299,7 +427,8 @@ class WebFetcher:
         except (LookupError, UnicodeEncodeError):
             body = urlencode(fields, encoding="utf-8")
         parts = urlparse(url)
-        headers = {"Referer": url, "Origin": f"{parts.scheme}://{parts.netloc}"}
+        headers = dict(cls._SUBMIT)
+        headers.update({"Referer": url, "Origin": f"{parts.scheme}://{parts.netloc}"})
         if form["method"] == "post":
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             return sess.post(form["action"], data=body, headers=headers, timeout=15)
