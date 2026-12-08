@@ -224,6 +224,8 @@ class _HttpLogSession(requests.Session):
             "set_cookie": resp.raw.headers.getlist("Set-Cookie") if resp.raw else [],
             "sent": sent,
             "cookie_names": cookie_names,
+            "conn": (resp.headers.get("Connection", "")
+                     if getattr(resp, "headers", None) is not None else ""),
             "content_type": (resp.headers.get("Content-Type", "")
                              if getattr(resp, "headers", None) is not None else ""),
             "body": WebFetcher._decode(resp)[
@@ -277,6 +279,11 @@ class WebFetcher:
     LOADING_RETRIES = 4            # 过渡页最多重试几次
     LOADING_WAIT_SEC = 1.2         # 每次重试前等多久（像人点刷新）
     LOADING_GIVEUP = "站点一直返回「内容正在载入」过渡页，请稍后重试"
+    _RELOAD = {        # 等同浏览器 location.reload(true)
+        "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin", "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
+    }
     _SCRIPT = {        # 页面里加载脚本
         "Accept": "*/*", "Sec-Fetch-Dest": "script", "Sec-Fetch-Mode": "no-cors",
         "Sec-Fetch-Site": "same-origin",
@@ -325,6 +332,12 @@ class WebFetcher:
             log_path = os.environ.get("MOYU_DEBUG_HTTP")
             cls._session = _HttpLogSession(log_path) if log_path else requests.Session()
             cls._session.headers.update(cls.HEADERS)
+            # 有的站点背后是多台服务器、靠连接粘滞来保持会话：
+            # 限制成一条连接，避免握手和随后的 reload 落到不同后端
+            adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=1,
+                                                    max_retries=0)
+            cls._session.mount("https://", adapter)
+            cls._session.mount("http://", adapter)
         return cls._session
 
     @classmethod
@@ -419,7 +432,10 @@ class WebFetcher:
             return _HtmlResponse(html_text, page_url)
 
         if allow_gate and page_resp is not None and cls._pass_ajax_gate(sess, page_url, page_resp, js):
-            resp = sess.get(page_url, timeout=15, headers=cls._NAV)
+            # 立刻按浏览器 reload 的方式重取，中间不插入等待：
+            # 服务器把「已校验」记在会话里，拖久了会话/连接可能已经换到别的后端
+            resp = sess.get(page_url, timeout=15,
+                            headers={**cls._RELOAD, "Referer": page_url})
             resp.raise_for_status()
             return resp
         return None
