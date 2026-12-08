@@ -765,20 +765,27 @@ class WebFetcher:
 
     @classmethod
     def _strip_link_lines(cls, el):
-        """去掉「整行就是一个链接」的导航行（首页 / 玄幻小说 / 加入书签 / 其他分类…）。
-
-        判据：链接文字几乎等于它父元素的全部文字 → 这一行只为导航存在。
-        正文里的链接通常夹在一段话中间，父元素还有大量其它文字，不会被误删。
-        """
-        for a in el.find_all("a"):
+        """清掉导航：整块几乎全是链接的（导航条/面包屑），以及整行只是一个链接的。"""
+        punct = set("|｜·»«>-—–/\\:：,，.。、~～ \t\r\n")
+        # 先整块清：文字不长、且链接文字占八成以上的块，基本就是导航
+        for tag in list(el.find_all(["div", "p", "ul", "ol", "dl", "td", "span", "section", "li"])):
+            if tag.parent is None:
+                continue
+            txt = tag.get_text(strip=True)
+            if not txt or len(txt) > 200:
+                continue
+            link_len = sum(len(a.get_text(strip=True)) for a in tag.find_all("a"))
+            if link_len and link_len / len(txt) >= 0.8:
+                tag.decompose()
+        # 再按行清：链接文字几乎等于父元素全部文字（剩下的只有分隔符）
+        for a in list(el.find_all("a")):
+            if a.parent is None:
+                continue
             text = a.get_text(strip=True)
             if not text:
                 continue
-            parent = a.parent
-            if parent is None:
-                continue
-            rest = parent.get_text(strip=True).replace(text, "", 1).strip()
-            if len(rest) <= 2:
+            rest = a.parent.get_text(strip=True).replace(text, "", 1).strip()
+            if len(rest) <= 2 or all(ch in punct for ch in rest):
                 a.decompose()
 
     @classmethod
@@ -814,14 +821,16 @@ class WebFetcher:
         cands = []
         for cid in ids:
             el = soup.find(id=cid)
-            if el is not None:
+            # 有的站把 id="content" 挂在 <body> 上，那是整页（含导航），不能当正文
+            if el is not None and el.name not in ("body", "html"):
                 cands.append(el)
         for name in classes:
-            cands.extend(soup.find_all(class_=name))
-        # 通用块元素也参与打分：站点正文容器常常不叫上面的名字
+            for el in soup.find_all(class_=name):
+                if el.name not in ("body", "html"):
+                    cands.append(el)
         cands.extend(soup.find_all(["div", "article", "section", "main", "td"])[:400])
 
-        best, best_score = "", -1.0
+        scored = []
         seen = set()
         for el in cands:
             key = id(el)
@@ -829,8 +838,21 @@ class WebFetcher:
                 continue
             seen.add(key)
             score, txt = cls._block_score(el)
-            if score > best_score:
-                best, best_score = txt, score
+            if score > 0:
+                scored.append((score, len(txt), txt))
+
+        best = ""
+        if scored:
+            top_score = max(s[0] for s in scored)
+            top_len = max(s[1] for s in scored)
+            # 在「文字几乎一样多、分数也接近」的候选里取最短的：
+            # 最外层容器通常多包一圈导航，越往里越干净
+            pool = [s for s in scored if s[1] >= top_len * 0.9 and s[0] >= top_score * 0.9]
+            if not pool:
+                # 最高分候选与最长候选不是同一个时可能筛空：退回分数最高的那个
+                pool = [max(scored, key=lambda s: s[0])]
+            pool.sort(key=lambda s: s[1])
+            best = pool[0][2]
 
         if len(best) < 200:
             p_text = "\n".join(
