@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -1243,6 +1244,34 @@ class WebFetcher:
         best = "\n".join(line.strip() for line in best.split("\n") if line.strip())
         return best or "未能提取到正文内容，请检查 URL 是否正确。"
 
+    # 这些是阅读界面的按钮/提示，不是正文（分页拼接后尤其会重复出现）
+    _UI_LINE = re.compile(
+        r"^(上一页|下一页|上一章|下一章|加入书签|推荐本书|加入书架|我的书架|章节列表|目录"
+        r"|返回书页|返回目录|←|→|<|>|\d{1,3}|\|)$"
+    )
+    # 纯数字+标点的行（站点水印 / 反爬标记，如「41251953。。」）
+    _JUNK_LINE = re.compile(r"^[\d\s。，、,.·\-—_]+$")
+    _UI_HINT = re.compile(
+        r"本章未完|请点击下一页|点击下一页继续|请记住本站|手机用户请浏览|最新网址"
+        r"|章节错误|求月票|求收藏|加入书签|推荐本书|随时随地都可以畅阅|期待精彩继续"
+        r"|下次我更新您才方便继续阅读|方便继续阅读|您也可以用手机版|手机版[:：]"
+    )
+
+    @classmethod
+    def clean_text(cls, text: str) -> str:
+        """清掉正文里的界面残留（翻页条、书签/书架按钮、连载提示等）"""
+        out = []
+        for line in str(text or "").split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            if cls._UI_LINE.match(line) or cls._JUNK_LINE.match(line):
+                continue
+            if cls._UI_HINT.search(line):
+                continue
+            out.append(line)
+        return "\n".join(out)
+
     @staticmethod
     def _find_next_link(soup: BeautifulSoup) -> str | None:
         patterns = [
@@ -1578,11 +1607,110 @@ class BookRules:
             if not content:
                 content = WebFetcher._extract_content(soup)
 
-        content = "\n".join(line.strip() for line in str(content or "").split("\n") if line.strip())
+        content = WebFetcher.clean_text(content)
         if len(content) < 30:
             raise RuntimeError("书源规则「%s」没取到正文" % (rule.get("name") or "未命名"))
         return {"title": (title or "未知标题").strip(), "content": content,
                 "next_url": next_url, "via_rule": rule.get("name") or "未命名"}
+
+
+class _WSClient:
+    """极简 WebSocket 客户端（只够和浏览器 DevTools 说话）。
+
+    不引入依赖：握手 + 文本帧收发 + ping/pong 就够用。
+    """
+
+    def __init__(self, ws_url, timeout=10):
+        m = re.match(r"wss?://([^/:]+):(\d+)(/.*)?$", ws_url)
+        if not m:
+            raise RuntimeError("看不懂的 WebSocket 地址: %s" % ws_url)
+        self.host, self.port, path = m.group(1), int(m.group(2)), m.group(3) or "/"
+        self.sock = socket.create_connection((self.host, self.port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        handshake = (
+            "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n" % (path, self.host, self.port, key)
+        )
+        self.sock.sendall(handshake.encode())
+        resp = self.sock.recv(4096)
+        if b"101" not in resp.split(b"\r\n")[0]:
+            raise RuntimeError("WebSocket 握手失败")
+        self._buf = b""
+
+    # ── 底层帧 ──
+    def _send_frame(self, payload: bytes, opcode=0x1):
+        header = bytearray([0x80 | opcode])
+        mask = os.urandom(4)
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += n.to_bytes(2, "big")
+        else:
+            header.append(0x80 | 127)
+            header += n.to_bytes(8, "big")
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def _read_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("WebSocket 连接已断开")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _recv_message(self):
+        while True:
+            b1, b2 = self._read_exact(2)
+            opcode = b1 & 0x0F
+            masked = b2 & 0x80
+            length = b2 & 0x7F
+            if length == 126:
+                length = int.from_bytes(self._read_exact(2), "big")
+            elif length == 127:
+                length = int.from_bytes(self._read_exact(8), "big")
+            mask = self._read_exact(4) if masked else None
+            data = self._read_exact(length)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if opcode == 0x8:
+                raise RuntimeError("浏览器关闭了调试连接")
+            if opcode == 0x9:                 # ping → 回 pong
+                self._send_frame(data, opcode=0xA)
+                continue
+            if opcode in (0x1, 0x2):
+                return data
+
+    def call(self, method, params=None, timeout=20):
+        self._send_frame(json.dumps({"id": 1, "method": method,
+                                     "params": params or {}}).encode("utf-8"))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                self.sock.settimeout(max(0.2, deadline - time.time()))
+                msg = json.loads(self._recv_message().decode("utf-8", "replace"))
+            except socket.timeout:
+                continue
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError("调试接口报错: %s" % msg["error"])
+                return msg.get("result")
+        raise RuntimeError("调试接口超时")
+
+    def close(self):
+        try:
+            self._send_frame(b"", opcode=0x8)
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
 
 class BrowserBridge:
@@ -1630,25 +1758,156 @@ class BrowserBridge:
                 return hit
         return None
 
+    _port = None                # 我们自己启动的浏览器调试端口
+
+    @classmethod
+    def _port_file(cls):
+        """浏览器把实际调试端口写在这个文件里（--remote-debugging-port=0 时由它分配）"""
+        return os.path.join(cls.profile_dir(), "DevToolsActivePort")
+
+    @staticmethod
+    def _port_busy(port, timeout=0.15):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    @classmethod
+    def _debug_port(cls, force=False):
+        """只返回**我们自己启动的**浏览器的调试端口；没有则 None。
+
+        绝不能扫端口找「任何一个 DevTools 端点」：这台机器上可能跑着别的
+        自动化工具（实测有另一个项目占着 9223），扫到就会连上、甚至劫持它的窗口。
+        正确做法是读自己专用配置目录里的 DevToolsActivePort。
+        """
+        if cls._port and cls._port_busy(cls._port):
+            return cls._port
+        try:
+            with open(cls._port_file(), encoding="utf-8", errors="ignore") as f:
+                first = (f.readline() or "").strip()
+        except OSError:
+            cls._port = None
+            return None
+        if not first.isdigit():
+            cls._port = None
+            return None
+        port = int(first)
+        if not cls._port_busy(port):
+            cls._port = None
+            return None
+        try:
+            r = requests.get("http://127.0.0.1:%d/json/version" % port, timeout=1.2)
+            if not r.ok:
+                cls._port = None
+                return None
+        except Exception:
+            cls._port = None
+            return None
+        cls._port = port
+        return port
+
+    @classmethod
+    def is_running(cls):
+        return cls._debug_port() is not None
+
     @classmethod
     def open_visible(cls, url):
-        """用可见浏览器打开（用户在这里输验证码 / 等加载）"""
+        """用可见浏览器打开（用户在这里输验证码 / 等加载）。
+
+        带 --remote-debugging-port，之后可以从这个**活着的**会话里直接读 DOM。
+        这一步是关键：会话 Cookie 只存内存、不落盘，关掉浏览器就没了。
+        """
         exe = cls.find_browser()
         if not exe:
             raise RuntimeError("找不到 Edge 或 Chrome")
-        cls.close_visible()
+        if cls.is_running():
+            cls.cdp_navigate(url)
+            return exe
+        cls._port = None
+        try:                                # 清掉上一次留下的端口文件
+            os.remove(cls._port_file())
+        except OSError:
+            pass
         cls._visible = subprocess.Popen(
             [exe, "--user-data-dir=" + cls.profile_dir(), "--no-first-run",
-             "--no-default-browser-check", url],
+             "--no-default-browser-check",
+             "--remote-debugging-port=0",       # 由浏览器自己选端口，避免撞上别人的工具
+             url],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        for _ in range(80):                 # 等它把端口写进 DevToolsActivePort
+            time.sleep(0.25)
+            if cls._debug_port() is not None:
+                break
+        if cls._debug_port() is None:
+            raise RuntimeError("浏览器调试端口没能就绪，请重试")
         return exe
+
+    # ── CDP：读活会话的 DOM ──
+    @classmethod
+    def _page_target(cls):
+        """挑一个页面 tab（优先当前活动页）"""
+        port = cls._debug_port()
+        if port is None:
+            return None
+        try:
+            r = requests.get("http://127.0.0.1:%d/json/list" % port, timeout=3)
+            items = [t for t in r.json() if t.get("type") == "page"]
+        except Exception:
+            return None
+        return items[0] if items else None
+
+    @classmethod
+    def cdp_eval(cls, expression, timeout=20):
+        """在浏览器当前页面里执行 JS，返回结果"""
+        target = cls._page_target()
+        if target is None:
+            raise RuntimeError("没有可用的浏览器页面")
+        ws = _WSClient(target["webSocketDebuggerUrl"])
+        try:
+            res = ws.call("Runtime.evaluate",
+                          {"expression": expression, "returnByValue": True}, timeout=timeout)
+        finally:
+            ws.close()
+        return (res or {}).get("result", {}).get("value")
+
+    @classmethod
+    def cdp_dom(cls):
+        """当前页面的完整 DOM（JS 执行之后）"""
+        dom = cls.cdp_eval("document.documentElement.outerHTML")
+        if not dom or len(dom) < 50:
+            raise RuntimeError("从浏览器读到的页面是空的")
+        return dom
+
+    @classmethod
+    def cdp_navigate(cls, url, wait=2.0):
+        """让浏览器跳到指定地址并等它加载完"""
+        target = cls._page_target()
+        if target is None:
+            raise RuntimeError("没有可用的浏览器页面")
+        ws = _WSClient(target["webSocketDebuggerUrl"])
+        try:
+            ws.call("Page.enable", {})
+            ws.call("Page.navigate", {"url": url})
+        finally:
+            ws.close()
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            time.sleep(0.6)
+            try:
+                if cls.cdp_eval("document.readyState") == "complete":
+                    break
+            except Exception:
+                continue
+        time.sleep(max(0.3, wait))
 
     @classmethod
     def close_visible(cls):
         """关掉我们自己开的可见窗口（关掉时浏览器会把 Cookie 落盘）"""
         proc = cls._visible
         cls._visible = None
+        cls._port = None
         if proc is None:
             return
         try:
@@ -1684,11 +1943,22 @@ class BrowserBridge:
             body_soup = BeautifulSoup(dom, "lxml")
             if WebFetcher._find_captcha_form(
                     type("R", (), {"content": dom.encode("utf-8"), "headers": {}})(), page_url):
-                raise RuntimeError("浏览器里还没过验证码：先用「在浏览器里打开本章」过完再取")
+                raise RuntimeError(
+                    "浏览器里还是验证码页：请在打开的浏览器窗口里输入验证码，"
+                    "等正文显示出来后，再点一次「从浏览器取回正文」（不要关那个浏览器）")
             title = WebFetcher._extract_title(body_soup)
             return nexts, title, WebFetcher._extract_content(body_soup)
 
-        dom = cls.dump_dom(url)
+        # 优先从「已经开着的浏览器」里读：用户可能刚在里面过了验证码，会话就在那儿
+        live = cls.is_running()
+
+        def grab(target_url):
+            if live:
+                cls.cdp_navigate(target_url)
+                return cls.cdp_dom()
+            return cls.dump_dom(target_url)
+
+        dom = grab(url)
         (next_page, next_chapter), title, first = scan(dom, url)
         parts = [first]
 
@@ -1699,13 +1969,13 @@ class BrowserBridge:
                 break
             page_url = next_page
             seen.add(page_url)
-            dom = cls.dump_dom(page_url)
+            dom = grab(page_url)
             (next_page, nxt_chapter), _, body = scan(dom, page_url)
             parts.append(body)
             if next_chapter is None:
                 next_chapter = nxt_chapter
 
-        content = "\n".join(p for p in parts if p)
+        content = WebFetcher.clean_text("\n".join(p for p in parts if p))
         if len(content) < 100:
             raise RuntimeError("浏览器取回的内容太短，可能页面还在加载或需要验证")
         return {"title": title, "content": content, "next_url": next_chapter,
@@ -3538,7 +3808,8 @@ class ReaderApp:
 
         def _do():
             try:
-                BrowserBridge.close_visible()      # 先关可见窗口，让 Cookie 落盘
+                # 注意：绝对不要在这里关浏览器。会话 Cookie 只存在浏览器的内存里，
+                # 关掉就没了，服务器会重新认为需要验证码。
                 result = BrowserBridge.fetch_chapter(url)
                 self._ui_call(lambda: self._on_browser_done(url, result, None))
             except Exception as err:
@@ -3800,7 +4071,7 @@ class ReaderApp:
                 parts.append(WebFetcher._extract_content(soup))
 
             title = next((t for t in titles if t and t != "未知标题"), "本地网页")
-            content = "\n".join(p for p in parts if p)
+            content = WebFetcher.clean_text("\n".join(p for p in parts if p))
             self.txt_book = None
             self.is_web_mode = True
             self.next_url = None
