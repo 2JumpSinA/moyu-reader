@@ -27,13 +27,149 @@ from ttkbootstrap.constants import (
     CENTER, BOTTOM,
 )
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+import base64
+import io
+from urllib.parse import urljoin, urlparse, urlencode
 
 
 
 # ═══════════════════════════════════════════════════════
 #                     网页抓取器
 # ═══════════════════════════════════════════════════════
+class CaptchaCancelled(Exception):
+    """用户关闭了验证码框，放弃本次抓取"""
+
+
+class CaptchaDialog:
+    """验证码输入框。
+
+    on_done(code)：code 为输入内容；"" = 换一张；None = 取消 / 关闭窗口。
+    只负责显示图片和收集输入，所有网络请求都留在抓取线程里。
+    """
+
+    def __init__(self, master, image_bytes, message, on_done, on_close=None):
+        self._on_done = on_done
+        self._on_close = on_close
+        self._finished = False
+        self._photo = None
+
+        win = self.win = tk.Toplevel(master)
+        win.title("需要验证码")
+        win.configure(bg="#FFFFFF")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        # 阅读模式下主窗 alpha 很低且带色键，弹窗可能继承后几乎看不见或整窗被抠空：强制复位
+        try:
+            win.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+        try:
+            win.attributes("-transparentcolor", "")
+        except tk.TclError:
+            try:
+                win.attributes("-transparentcolor", "#010203")
+            except tk.TclError:
+                pass
+
+        tk.Label(win, text=message, bg="#FFFFFF", fg="#333333",
+                 font=("Microsoft YaHei", 10)).pack(padx=20, pady=(16, 10))
+
+        row = tk.Frame(win, bg="#FFFFFF")
+        row.pack(padx=20, pady=(0, 14))
+        self._img_label = tk.Label(row, bg="#F3F3F3", bd=1, relief="solid",
+                                   padx=6, pady=6, fg="#999999",
+                                   font=("Microsoft YaHei", 9))
+        self._img_label.pack(side=LEFT)
+        self._entry = tk.Entry(row, width=7, font=("Consolas", 18), justify="center",
+                               bd=1, relief="solid")
+        self._entry.pack(side=LEFT, padx=(14, 0), ipady=5)
+        self.set_image(image_bytes)
+
+        btns = tk.Frame(win, bg="#FFFFFF")
+        btns.pack(pady=(0, 16))
+        tk.Button(btns, text="确定", command=self._ok, width=8, cursor="hand2",
+                  bg="#3B82F6", fg="#FFFFFF", activebackground="#2563EB",
+                  activeforeground="#FFFFFF", bd=0, pady=4,
+                  font=("Microsoft YaHei", 9)).pack(side=LEFT, padx=4)
+        tk.Button(btns, text="换一张", command=self._refresh, width=8, cursor="hand2",
+                  bg="#EEEEEE", fg="#333333", activebackground="#E0E0E0", bd=0,
+                  pady=4, font=("Microsoft YaHei", 9)).pack(side=LEFT, padx=4)
+        tk.Button(btns, text="取消", command=self._cancel, width=8, cursor="hand2",
+                  bg="#EEEEEE", fg="#333333", activebackground="#E0E0E0", bd=0,
+                  pady=4, font=("Microsoft YaHei", 9)).pack(side=LEFT, padx=4)
+
+        win.bind("<Return>", lambda _e: self._ok())
+        win.bind("<Escape>", lambda _e: self._cancel())
+        win.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        # 居中屏幕（阅读模式下主窗可能很小或已隐身，不能相对主窗定位）
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_width()) // 2
+        y = int(win.winfo_screenheight() * 0.35)
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.lift()
+        try:
+            win.grab_set()          # 局部抓取：回车 / Esc 稳定落到本窗口
+            win.focus_force()
+            self._entry.focus_set()
+        except tk.TclError:
+            pass
+
+    def _load_photo(self, data):
+        """验证码图片 → PhotoImage，并放大到约 240px 宽（原图常常只有 100px 左右，太小看不清）"""
+        if not data:
+            return None
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(io.BytesIO(data))
+            im.load()
+            w, h = im.size
+            scale = max(1, min(8, 240 // max(w, 1)))
+            if scale > 1:
+                im = im.resize((w * scale, h * scale), Image.NEAREST)
+            return ImageTk.PhotoImage(im, master=self.win)
+        except Exception:
+            pass
+        # 没有 PIL 时 Tk 原生只认 PNG / GIF
+        try:
+            return tk.PhotoImage(data=base64.b64encode(data), master=self.win)
+        except tk.TclError:
+            return None
+
+    def set_image(self, data):
+        self._photo = self._load_photo(data)
+        if self._photo is not None:
+            self._img_label.configure(image=self._photo, text="")
+        else:
+            self._img_label.configure(image="", text="图片加载失败\n请点「换一张」",
+                                      width=18, height=3)
+
+    def _ok(self):
+        # 验证码里不会有空白：误敲的空格全部去掉，别让它白白导致验证失败
+        code = "".join(self._entry.get().split())
+        if code:
+            self._finish(code)
+
+    def _refresh(self):
+        self._finish("")
+
+    def _cancel(self):
+        self._finish(None)
+
+    def _finish(self, code):
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self.win.grab_release()
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        if self._on_close:
+            self._on_close()
+        self._on_done(code)
+
+
 class WebFetcher:
     """抓取网页小说内容"""
 
@@ -42,23 +178,218 @@ class WebFetcher:
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
-        )
+        ),
+        "Accept-Language": "zh-CN,zh;q=0.9",
     }
 
-    @staticmethod
-    def fetch(url: str) -> dict:
-        resp = requests.get(url, headers=WebFetcher.HEADERS, timeout=15)
-        resp.raise_for_status()
-        resp.encoding = resp.apparent_encoding or "utf-8"
-        soup = BeautifulSoup(resp.text, "lxml")
+    # 验证码图片的线索（src / id / name / alt 任一命中）
+    _CAPTCHA_HINT = re.compile(
+        r"getcode|captcha|verify|vcode|checkcode|seccode|imgcode|yanzheng"
+        r"|validate|vaildate|verification|/code\.(?:asp|php|jsp|aspx)",
+        re.IGNORECASE,
+    )
+    # 验证码输入框的线索
+    _CODE_FIELD = re.compile(r"yzm|code|captcha|verify|vail|check|yanzheng|valid",
+                             re.IGNORECASE)
+    # 明确不是验证码的输入框
+    _NOT_CODE = re.compile(
+        r"user|pass|pwd|acct|email|mail|phone|mobile|tel|search|keyword"
+        r"|^q$|^wd$|url|name$",
+        re.IGNORECASE,
+    )
+    _MAX_CAPTCHA_TRIES = 8
 
-        title = WebFetcher._extract_title(soup)
-        content = WebFetcher._extract_content(soup)
-        next_url = WebFetcher._find_next_link(soup)
+    _session = None
+
+    @classmethod
+    def session(cls):
+        """全进程共用一个会话。
+
+        验证通过后网站靠 Cookie 认人（如实测的 ASPSESSIONID + 验证码 Cookie），
+        用裸 requests.get 每次都是新的匿名身份：永远过不了验证码，
+        即使过了，抓下一章时也会丢。
+        """
+        if cls._session is None:
+            cls._session = requests.Session()
+            cls._session.headers.update(cls.HEADERS)
+        return cls._session
+
+    @classmethod
+    def fetch(cls, url: str, ask_captcha=None) -> dict:
+        """抓取章节。ask_captcha(image_bytes, message) -> 验证码 / "" 换一张 / None 取消"""
+        sess = cls.session()
+        resp = sess.get(url, timeout=15)
+        resp.raise_for_status()
+
+        # 正文没抓到且页面里确实有验证码表单 → 交给用户输入。
+        # 顺序不能反：很多网站每页侧栏都带登录验证码，正文抓到了就不该弹框。
+        if ask_captcha is not None and len(cls._peek_content(resp)) < 200:
+            if cls._find_captcha_form(resp, url):
+                resp = cls._pass_captcha(sess, url, ask_captcha, page=resp)
+
+        soup = BeautifulSoup(cls._decode(resp), "lxml")
+        title = cls._extract_title(soup)
+        content = cls._extract_content(soup)
+        next_url = cls._find_next_link(soup)
         if next_url:
             next_url = urljoin(url, next_url)
 
         return {"title": title, "content": content, "next_url": next_url}
+
+    # ── 验证码相关 ──
+    @staticmethod
+    def _decode(resp) -> str:
+        charset = resp.apparent_encoding or resp.encoding or "utf-8"
+        try:
+            return resp.content.decode(charset, "replace")
+        except (LookupError, TypeError):
+            return resp.content.decode("utf-8", "replace")
+
+    @classmethod
+    def _peek_content(cls, resp) -> str:
+        """只读预估正文长度（_extract_content 会裁剪 soup，所以每次新解析）"""
+        return cls._extract_content(BeautifulSoup(cls._decode(resp), "lxml"))
+
+    @classmethod
+    def _pass_captcha(cls, sess, url: str, ask_captcha, page=None):
+        """走完验证码流程，返回已通过验证的响应。
+
+        每一轮都照浏览器的做法来：取页面 → 取图 → 提交；
+        答错或点「换一张」就重新取页面（有的网站每次加载会换令牌）。
+        page：调用方已经取到的验证码页，省一次重复请求。
+        """
+        message = "该网站需要输入验证码才能阅读"
+        for _ in range(cls._MAX_CAPTCHA_TRIES):
+            if page is None:
+                page = sess.get(url, timeout=15)
+                page.raise_for_status()
+            form = cls._find_captcha_form(page, url)
+            if form is None:
+                return page            # 已不再是验证码页
+
+            img_url = form["img_url"]
+            try:
+                img = sess.get(img_url, headers={"Referer": url}, timeout=15)
+                data = img.content if img.ok else b""
+            except requests.RequestException:
+                data = b""
+
+            code = ask_captcha(data, message)
+            if code is None:
+                raise CaptchaCancelled("已取消验证码")
+            if not code:                # 换一张
+                page = None
+                continue
+
+            page = cls._submit(sess, url, form, code)
+            page.raise_for_status()
+            if len(cls._peek_content(page)) >= 200:
+                return page
+            if cls._find_captcha_form(page, url) is None:
+                return page            # 验证码页已经没有了（正文短是另一回事）
+            page = None
+            message = "验证码不对，已换了一张，请重新输入"
+        raise RuntimeError("验证码连续错误，请重新抓取")
+
+    @classmethod
+    def _submit(cls, sess, url: str, form, code: str):
+        fields = list(form["fields"]) + [(form["code_name"], code)]
+        try:
+            body = urlencode(fields, encoding=form["charset"])
+        except (LookupError, UnicodeEncodeError):
+            body = urlencode(fields, encoding="utf-8")
+        parts = urlparse(url)
+        headers = {"Referer": url, "Origin": f"{parts.scheme}://{parts.netloc}"}
+        if form["method"] == "post":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            return sess.post(form["action"], data=body, headers=headers, timeout=15)
+        joiner = "&" if "?" in form["action"] else "?"
+        return sess.get(form["action"] + joiner + body, headers=headers, timeout=15)
+
+    @classmethod
+    def _find_captcha_form(cls, resp, base_url: str):
+        """在页面里找「带图片验证码的表单」，找不到返回 None"""
+        soup = BeautifulSoup(cls._decode(resp), "lxml")
+        for form in soup.find_all("form"):
+            img = None
+            for im in form.find_all("img"):
+                blob = " ".join(str(im.get(k) or "") for k in
+                                ("src", "id", "name", "alt", "title", "class", "onclick"))
+                if im.get("src") and cls._CAPTCHA_HINT.search(blob):
+                    img = im
+                    break
+            if img is None:
+                continue
+
+            inputs = form.find_all("input")
+            # 带密码框的是登录 / 注册表单，不是阅读验证，不去碰它
+            if form.find("input", attrs={"type": re.compile("password", re.I)}):
+                continue
+
+            def text_inputs():
+                for inp in inputs:
+                    if (inp.get("type") or "text").lower() in ("text", "number", "tel"):
+                        yield inp
+
+            def label_of(inp):
+                return inp.get("name") or inp.get("id") or ""
+
+            # 优先级：名字像验证码 → maxlength 很短 → 其余不像账号/搜索框的
+            code_input = next((i for i in text_inputs()
+                               if cls._CODE_FIELD.search(label_of(i))), None)
+            if code_input is None:
+                code_input = next((i for i in text_inputs()
+                                   if str(i.get("maxlength") or "").isdigit()
+                                   and int(i["maxlength"]) <= 6), None)
+            if code_input is None:
+                code_input = next((i for i in text_inputs()
+                                   if not cls._NOT_CODE.search(label_of(i))), None)
+            code_name = code_input.get("name") if code_input is not None else None
+            if not code_name:
+                continue
+
+            # 照浏览器提交时的样子收集其它字段（隐藏令牌、提交按钮等）
+            fields = []
+            for inp in inputs:
+                name = inp.get("name")
+                if not name or inp is code_input:
+                    continue
+                itype = (inp.get("type") or "text").lower()
+                value = inp.get("value") or ""
+                if itype in ("hidden", "submit", "image", "button"):
+                    fields.append((name, value))
+                elif itype in ("checkbox", "radio"):
+                    if inp.has_attr("checked"):
+                        fields.append((name, value))
+                elif itype == "password":
+                    continue
+                elif value:
+                    fields.append((name, value))
+            for sel in form.find_all("select"):
+                if sel.get("name"):
+                    opt = sel.find("option", value=True) or sel.find("option")
+                    if opt is not None:
+                        fields.append((sel["name"], opt.get("value") or opt.get_text(strip=True)))
+            for ta in form.find_all("textarea"):
+                if ta.get("name"):
+                    fields.append((ta["name"], ta.get_text()))
+
+            charset = (form.get("accept-charset") or "").split(",")[0].strip() \
+                or resp.encoding or resp.apparent_encoding or "utf-8"
+            try:
+                "验证".encode(charset)
+            except (LookupError, UnicodeEncodeError):
+                charset = "utf-8"
+
+            return {
+                "action": urljoin(base_url, (form.get("action") or "").strip()),
+                "method": (form.get("method") or "get").strip().lower(),
+                "fields": fields,
+                "code_name": code_name,
+                "img_url": urljoin(base_url, img["src"].strip()),
+                "charset": charset,
+            }
+        return None
 
     @staticmethod
     def _extract_title(soup: BeautifulSoup) -> str:
@@ -862,7 +1193,7 @@ class ReaderApp:
 
         def _do():
             try:
-                result = WebFetcher.fetch(url)
+                result = WebFetcher.fetch(url, ask_captcha=self._ask_captcha)
                 self.root.after(0, lambda: self._on_fetch_done(url, result, append=True))
             except Exception as err:
                 msg = str(err)
@@ -1874,6 +2205,40 @@ class ReaderApp:
     # ────────────────────────────────────
     #             网页抓取
     # ────────────────────────────────────
+    def _ask_captcha(self, image_bytes, message):
+        """抓取线程调用：切到主线程弹验证码框，阻塞到用户作答。
+
+        返回输入的验证码；"" 表示换一张；None 表示取消。
+        """
+        result = {"code": None}
+        done = threading.Event()
+
+        def _finish(code):
+            if not done.is_set():
+                result["code"] = code
+                done.set()
+
+        def _show():
+            if self._exiting:
+                _finish(None)
+                return
+            self._dialog_open = True
+            self._sync_input_layer(False)
+            try:
+                CaptchaDialog(self.root, image_bytes, message, on_done=_finish,
+                              on_close=lambda: setattr(self, "_dialog_open", False))
+            except tk.TclError:
+                self._dialog_open = False
+                _finish(None)
+
+        try:
+            self.root.after(0, _show)
+        except (RuntimeError, tk.TclError):
+            # 主线程已不在事件循环里（程序正在退出）：按取消处理，别让抓取线程卡死
+            return None
+        done.wait()
+        return result["code"]
+
     def _on_fetch(self):
         url = self.var_url.get().strip()
         if not url:
@@ -1893,7 +2258,7 @@ class ReaderApp:
 
         def _do():
             try:
-                result = WebFetcher.fetch(url)
+                result = WebFetcher.fetch(url, ask_captcha=self._ask_captcha)
                 self.root.after(0, lambda: self._on_fetch_done(url, result))
             except Exception as err:
                 msg = str(err)

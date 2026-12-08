@@ -30,15 +30,40 @@ python -m venv .venv
 - 设置与进度写到 `%APPDATA%\moyu-reader\settings.json`
 - 保存时机：翻章/续章、切模式、外观变更、滚动停稳 1.5s、退出（X / Alt+F4 / Shift+W）、20s 周期兜底
 - 启动自动恢复上次书目、章节与滚动位置；坏文件静默降级
+- **任何实例化 `ReaderApp` 的测试脚本，必须先把 `APPDATA` 指到临时目录**
+  （`os.environ["APPDATA"] = tempfile.mkdtemp()`，且要在构造 `ReaderApp` 之前）。
+  否则测试实例的定时保存和 `_force_exit()` 会把测试状态写进真实 `settings.json`，冲掉用户的阅读进度。
 
 ## 单实例
 
 - 用命名互斥量 + 命名事件实现：再次启动不会开新窗口，而是把已运行实例唤到前台后自行退出。
-- 因此不会有第二个进程抢 `Ctrl+Alt+M` 全局热键。
+- 因此不会有第二个进程抢 `Ctrl+Shift+V` 全局唤回热键。
+- 用户可能把 exe 改成任意名字运行（实例：`kou1rest2.exe`，与发布的 exe 哈希一致）。
+  找运行中的实例不要按进程名，用本地的 `_close_running_reader.py`（未入库）：按窗口标题「会议记录」+ 窗口类
+  `TkTopLevel` 枚举（隐身时也枚举得到），发 `WM_CLOSE` 让它保存进度后退出。
+  「启动源码调试.bat」（同样是本地脚本）会先调它，再跑源码版。
+  测试源码版之前必须先关掉旧实例，否则新实例会判「已有实例」直接退出，看起来像新版没生效。
+  注意 `.venv\Scripts\python.exe` 只是启动器，真正的解释器是它的子进程，PID 对不上。
+
+## 网页抓取与验证码
+
+- `WebFetcher.session()` 是全进程共用的 `requests.Session`。有的网站验证通过后靠 Cookie 认人，
+  裸 `requests.get` 每次都是匿名身份：永远过不了验证，即使过了抓下一章也会丢。
+- 正文不足 200 字、且页面里有「带图片的验证码表单」时走验证码流程：
+  `_find_captcha_form` → `_pass_captcha`（取图 → 用户输入 → 按浏览器格式提交）。
+  正文够长就不弹框，避免被侧栏的登录验证码误伤；带密码框的表单一律跳过。
+- 验证码必须由用户手动输入，不做自动识别或绕过。
+- 所有网络请求都在抓取线程里，`CaptchaDialog` 只负责显示图片和收集输入；
+  线程间用 `ReaderApp._ask_captcha` 衔接（`root.after` 切主线程 + `Event` 阻塞等用户作答）。
+- 在非 mainloop 的测试里从子线程调 `root.after` 会抛 `RuntimeError: main thread is not in main loop`：
+  弹窗类测试必须跑在真实 `mainloop()` 里，用 `after` 驱动步骤。
+- 浏览器导出的 HAR 常是脱敏版（Cookie 头被抹掉），不能据此断定网站不依赖 Cookie，
+  要实测响应的 `Set-Cookie`。
 
 ## 约定
 
-- 单文件应用（`main.py`），不引入额外运行时依赖
+- 单文件应用（`main.py`），不引入额外运行时依赖；唯一例外是验证码图片解码用的 Pillow
+  （`CaptchaDialog._load_photo` 内惰性导入；缺失时窗口仍可用，图片位置提示「换一张」）
 - 无痕优先：不写日志、不弹错误框、异常静默；排障用 `MOYU_DEBUG=1` 看 stderr
 - 全局热键必须"注册与消息泵同线程"，否则 `WM_HOTKEY` 收不到
 - 透明窗口的背景点击会穿透，悬停显隐用光标位置轮询而非 `<Enter>/<Leave>`
@@ -48,8 +73,10 @@ python -m venv .venv
   - 闲置隐身（`_idle_hidden=True`）：`_idle_tick` 每秒检查，到期 alpha 0，不响应悬停
   后两者都是深度隐身，只能 Esc / Ctrl+Shift+V 唤回。新增任何「检查是否隐身」的判断，
   必须同时覆盖 `_boss_hidden` 和 `_idle_hidden`，否则闲置隐身会被悬停逻辑误显形。
-- 闲置隐身是两级判定：连续滚动累计 ≥ `IDLE_SCROLL_GATE_SEC` 才算「阅读中」，
-  之后 `IDLE_HIDE_MINUTES` 分钟没滚动才隐身；从未达门槛则从进入阅读模式起算。
+- 闲置隐身的判定：**任何一次滚动都无条件刷新闲置计时起点**（只要还在滚就不会隐身）；
+  `IDLE_SCROLL_GATE_SEC` 只用来标记 `_idle_reading`，不参与隐身判定。
+  曾把刷新写在「达到滚动门槛」分支里，导致断续阅读（间隔 > 1s 累计清零）永远达不到门槛，
+  读得再勤也会在到期后隐身。隐身状态下滚动滚轮会直接唤回。
 
 ## Agent skills
 
