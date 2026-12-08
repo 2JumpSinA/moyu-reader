@@ -51,70 +51,23 @@ python -m venv .venv
 - 「窗口消失」不等于「进程退出」：单实例互斥量到进程退出才释放。
   关闭旧实例后必须等进程真正退出、互斥量释放，再启动新实例，否则新实例会判「已有实例」自行退出。
 
-## 网页抓取与验证码
+## 网页抓取（纯 HTTP）
 
-- `WebFetcher.session()` 是全进程共用的 `requests.Session`。有的网站验证通过后靠 Cookie 认人，
-  裸 `requests.get` 每次都是匿名身份：永远过不了验证，即使过了抓下一章也会丢。
-- 正文不足 200 字、且页面里有「带图片的验证码表单」时走验证码流程：
-  `_find_captcha_form` → `_pass_captcha`（取图 → 用户输入 → 按浏览器格式提交）。
-  正文够长就不弹框，避免被侧栏的登录验证码误伤；带密码框的表单一律跳过。
-- 验证码必须由用户手动输入，不做自动识别或绕过。
-- 所有网络请求都在抓取线程里，`CaptchaDialog` 只负责显示图片和收集输入；
-  线程间用 `ReaderApp._ask_captcha` 衔接（`root.after` 切主线程 + `Event` 阻塞等用户作答）。
-- 在非 mainloop 的测试里从子线程调 `root.after` 会抛 `RuntimeError: main thread is not in main loop`：
-  弹窗类测试必须跑在真实 `mainloop()` 里，用 `after` 驱动步骤。
+- `WebFetcher.session()` 全进程共用；验证通过后有的站点靠 Cookie 认人。
+- 正文不足 200 字、且页面里有「带图片的验证码表单」时**不再让用户输入**：
+  直接抛 `WebFetcher.NEED_BROWSER`，提示改用「浏览器取正文」。
+  **内部验证码输入流程（CaptchaDialog / ask_captcha / 验证码图片解码）已全部移除**
+  —— 那条路在多后端无粘滞的站点上本来就走不通，且移除后不再依赖 Pillow。
+- `_find_captcha_form` 仍保留：浏览器取正文时用它判断「页面还是验证码页」。
+- 带密码框的登录/注册表单不算验证码，一律跳过。
 - 浏览器导出的 HAR 常是脱敏版（Cookie 头被抹掉），不能据此断定网站不依赖 Cookie，
   要实测响应的 `Set-Cookie`。
-- 「内容正在载入，请刷新几次」这类过渡页：`_is_loading`（只对没有正文的页面判定）→ `_get_readable`
-  自动刷新，最多 `LOADING_RETRIES` 次、每次间隔 `LOADING_WAIT_SEC`；验证码提交后遇到过渡页则把表单
-  原样重新提交（浏览器里点「刷新」就是 `location.reload`），被拒就改用普通请求兜底；仍不行抛 `LOADING_GIVEUP`。
-- 请求头按类型区分（`HEADERS` + `_NAV` / `_SUBMIT` / `_IMG`），尽量与浏览器一致。
-  实测现象：同一次验证，浏览器 POST 直接拿到正文，阅读器拿到过渡页，**原因未确认**。
-- 诊断：设 `MOYU_DEBUG_HTTP=<文件>` 后会话换成 `_HttpLogSession`，每个请求 / 响应追加写成一行 JSON
-  （不含 Cookie 的值）。本地的「诊断验证码.bat」就是设好这个变量再跑 `_dev_launch.py`；平时不创建、不写文件。
-- `MOYU_DEV_DRYRUN=1`：启动器只验证链路，不关实例、不启动阅读器（零副作用），用来自测 bat。
-- 两个未确认的点（等诊断数据）：验证通过后是整个会话放行还是每章都要验证；过渡页为什么出现。
-
-## 过渡页的真实形态（诊断日志确认）
-
-诊断日志（2026-12-08，书仔中文）确认：那个 555 字节的「内容正在载入……请刷新几次即可」**不是**普通的
-加载提示，而是一个 **JS 载入器**——正文不在 HTML 里，浏览器靠页面里的
-`<script src="/nnxswnn/xxx.js?随机数">` 把正文载入：
-
-```html
-<div>内容正在载入……如果超过5秒没显示，请刷新几次即可</div>
-<div onClick="location.reload();">刷新</div>
-<script>var c2="1dd3fab46de1f80e";</script>
-<script type="text/javascript" src="/nnxswnn/2318567360.js?9171259"></script>
-```
-
-- 所以「照站点说的刷新几次」对阅读器**没用**（刷新多少次都是同一个空壳）；「请刷新几次」是给浏览器用户看的。
-- 处理：`_find_loader_script` 找出这个脚本（跳过 jquery / head.js 等通用库）→ `_follow_loader_script`
-  取回并用 `_extract_from_loader_js` 抠出正文（**不执行 JS**，只认字符串字面量 + 常见转义：
-  反斜杠转义、`\uXXXX`、`%uXXXX`、`%XX`、HTML 实体）；认不出就退回「刷新」，仍不行抛 `LOADING_GIVEUP`。
-- 注意 Python 的 `urllib.parse.unquote` **不认 `%uXXXX`**（实测解完原样不变），要用 `_percent_decode` 自己解。
-- 诊断日志还确认：验证码是被接受的（POST 响应清空了验证码 Cookie、下发两个「已验证」Cookie），
-  服务器几乎每次请求都下发一个**新名字**的会话 Cookie。
-
-### 载入器的第二种形态：Ajax + MD5 握手（实见，书仔中文）
-
-诊断日志里 `2318567360.js`（6191 字节）里**没有正文**，而是一个 MD5 + Ajax 协议：
-
-```js
-Ajax.open("GET", ajax(c2), false);          // ajax() = "/8fa64cf70ef8d455/" + md5(c2) + "2318567360/"
-Ajax.send(null);
-// 响应 split(",")[0] == "ok" → window.location.reload(true)
-```
-
-c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所以完整流程是：
-**取过渡页 → 取脚本 → md5(c2) 拼地址请求一次 → 得到 ok → 重新请求页面才给正文**。
-这就是「刷新多少次都只有空壳」的原因——少了这次握手。
-
-- 实现：`_pass_ajax_gate`（解析 `_C2` / `_GATE_TEMPLATE`，md5 后用 `_SCRIPT` 头带 Referer 请求）。
-- **每次刷新后的过渡页 c2 都是新的**，所以允许每次页面加载都重新握手；
-  次数由 `LOADING_RETRIES` 兜底，不会死循环。
-- 用旧日志里的 c2 实测握手地址返回 404——c2 与 Cookie 会话绑定，**必须用当次会话的 c2**，
-  也就是说这一步只能由「有验证码的真实会话」验证，离线无法构造。
+- 「内容正在载入」过渡页：`_is_loading`（只对没有正文的页面判定）→ `_get_readable`
+  刷新最多 `LOADING_RETRIES` 次；过渡页里有「把正文写进字符串」的脚本时
+  `_follow_loader_script` 会跟着取（不执行 JS，只解字符串）。
+- Ajax + MD5 握手那类站点**不再在 HTTP 层复现协议**（实测握手成功也拿不到正文），交给浏览器。
+- 请求头按类型区分（`HEADERS` + `_NAV` / `_SUBMIT` / `_IMG`）。
+- 诊断：设 `MOYU_DEBUG_HTTP=<文件>` 后每个请求/响应追加写成一行 JSON（不含 Cookie 值）。
 
 ## 书源规则（`BookRules`，A 路线）
 
@@ -188,8 +141,7 @@ c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所�
 
 ## 约定
 
-- 单文件应用（`main.py`），不引入额外运行时依赖；唯一例外是验证码图片解码用的 Pillow
-  （`CaptchaDialog._load_photo` 内惰性导入；缺失时窗口仍可用，图片位置提示「换一张」）
+- 单文件应用（`main.py`）。内部验证码输入移除后**不再依赖 Pillow**（验证码图片解码已删）
 - **可选依赖**（装了就用，没装自动退回，不报错）：
   - `curl_cffi`：会话后端，`impersonate="chrome"` 伪装 TLS/JA3 与 HTTP/2 指纹。
     很多 WAF 只看这个就能分辨「不是浏览器」，然后每次给新会话（实测某些站点

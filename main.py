@@ -50,140 +50,6 @@ from urllib.parse import urljoin, urlparse, urlencode, unquote
 # ═══════════════════════════════════════════════════════
 #                     网页抓取器
 # ═══════════════════════════════════════════════════════
-class CaptchaCancelled(Exception):
-    """用户关闭了验证码框，放弃本次抓取"""
-
-
-class CaptchaDialog:
-    """验证码输入框。
-
-    on_done(code)：code 为输入内容；"" = 换一张；None = 取消 / 关闭窗口。
-    只负责显示图片和收集输入，所有网络请求都留在抓取线程里。
-    """
-
-    def __init__(self, master, image_bytes, message, on_done, on_close=None):
-        self._on_done = on_done
-        self._on_close = on_close
-        self._finished = False
-        self._photo = None
-
-        win = self.win = tk.Toplevel(master)
-        win.title("需要验证码")
-        win.configure(bg="#FFFFFF")
-        win.resizable(False, False)
-        win.attributes("-topmost", True)
-        # 阅读模式下主窗 alpha 很低且带色键，弹窗可能继承后几乎看不见或整窗被抠空：强制复位
-        try:
-            win.attributes("-alpha", 1.0)
-        except tk.TclError:
-            pass
-        try:
-            win.attributes("-transparentcolor", "")
-        except tk.TclError:
-            try:
-                win.attributes("-transparentcolor", "#010203")
-            except tk.TclError:
-                pass
-
-        tk.Label(win, text=message, bg="#FFFFFF", fg="#333333",
-                 font=("Microsoft YaHei", 10)).pack(padx=20, pady=(16, 10))
-
-        row = tk.Frame(win, bg="#FFFFFF")
-        row.pack(padx=20, pady=(0, 14))
-        self._img_label = tk.Label(row, bg="#F3F3F3", bd=1, relief="solid",
-                                   padx=6, pady=6, fg="#999999",
-                                   font=("Microsoft YaHei", 9))
-        self._img_label.pack(side=LEFT)
-        self._entry = tk.Entry(row, width=7, font=("Consolas", 18), justify="center",
-                               bd=1, relief="solid")
-        self._entry.pack(side=LEFT, padx=(14, 0), ipady=5)
-        self.set_image(image_bytes)
-
-        btns = tk.Frame(win, bg="#FFFFFF")
-        btns.pack(pady=(0, 16))
-        tk.Button(btns, text="确定", command=self._ok, width=8, cursor="hand2",
-                  bg="#3B82F6", fg="#FFFFFF", activebackground="#2563EB",
-                  activeforeground="#FFFFFF", bd=0, pady=4,
-                  font=("Microsoft YaHei", 9)).pack(side=LEFT, padx=4)
-        tk.Button(btns, text="换一张", command=self._refresh, width=8, cursor="hand2",
-                  bg="#EEEEEE", fg="#333333", activebackground="#E0E0E0", bd=0,
-                  pady=4, font=("Microsoft YaHei", 9)).pack(side=LEFT, padx=4)
-        tk.Button(btns, text="取消", command=self._cancel, width=8, cursor="hand2",
-                  bg="#EEEEEE", fg="#333333", activebackground="#E0E0E0", bd=0,
-                  pady=4, font=("Microsoft YaHei", 9)).pack(side=LEFT, padx=4)
-
-        win.bind("<Return>", lambda _e: self._ok())
-        win.bind("<Escape>", lambda _e: self._cancel())
-        win.protocol("WM_DELETE_WINDOW", self._cancel)
-
-        # 居中屏幕（阅读模式下主窗可能很小或已隐身，不能相对主窗定位）
-        win.update_idletasks()
-        x = (win.winfo_screenwidth() - win.winfo_width()) // 2
-        y = int(win.winfo_screenheight() * 0.35)
-        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-        win.lift()
-        try:
-            win.grab_set()          # 局部抓取：回车 / Esc 稳定落到本窗口
-            win.focus_force()
-            self._entry.focus_set()
-        except tk.TclError:
-            pass
-
-    def _load_photo(self, data):
-        """验证码图片 → PhotoImage，并放大到约 240px 宽（原图常常只有 100px 左右，太小看不清）"""
-        if not data:
-            return None
-        try:
-            from PIL import Image, ImageTk
-            im = Image.open(io.BytesIO(data))
-            im.load()
-            w, h = im.size
-            scale = max(1, min(8, 240 // max(w, 1)))
-            if scale > 1:
-                im = im.resize((w * scale, h * scale), Image.NEAREST)
-            return ImageTk.PhotoImage(im, master=self.win)
-        except Exception:
-            pass
-        # 没有 PIL 时 Tk 原生只认 PNG / GIF
-        try:
-            return tk.PhotoImage(data=base64.b64encode(data), master=self.win)
-        except tk.TclError:
-            return None
-
-    def set_image(self, data):
-        self._photo = self._load_photo(data)
-        if self._photo is not None:
-            self._img_label.configure(image=self._photo, text="")
-        else:
-            self._img_label.configure(image="", text="图片加载失败\n请点「换一张」",
-                                      width=18, height=3)
-
-    def _ok(self):
-        # 验证码里不会有空白：误敲的空格全部去掉，别让它白白导致验证失败
-        code = "".join(self._entry.get().split())
-        if code:
-            self._finish(code)
-
-    def _refresh(self):
-        self._finish("")
-
-    def _cancel(self):
-        self._finish(None)
-
-    def _finish(self, code):
-        if self._finished:
-            return
-        self._finished = True
-        try:
-            self.win.grab_release()
-            self.win.destroy()
-        except tk.TclError:
-            pass
-        if self._on_close:
-            self._on_close()
-        self._on_done(code)
-
-
 class _HtmlResponse:
     """把从脚本里取出的正文包装成 Response 的样子，走和普通页面一样的解析"""
 
@@ -397,6 +263,9 @@ class WebFetcher:
     LOADING_RETRIES = 4            # 过渡页最多重试几次
     LOADING_WAIT_SEC = 1.2         # 每次重试前等多久（像人点刷新）
     LOADING_GIVEUP = "站点一直返回「内容正在载入」过渡页，请稍后重试"
+    NEED_BROWSER = ("这个站点需要验证码或执行脚本才能给正文。"
+                    "请用右键「浏览器取正文 → 在浏览器里打开本章」，"
+                    "在里面过完验证码，再点「从浏览器取回正文」")
     _RELOAD = {        # 等同浏览器 location.reload(true)
         "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Site": "same-origin", "Sec-Fetch-User": "?1",
@@ -414,8 +283,6 @@ class WebFetcher:
         re.IGNORECASE,
     )
     # Ajax 握手：脚本里的 var c2="..."，以及 "/前缀/" + temp + "/后缀/" 的地址模板
-    _C2 = re.compile(r"""var\s+c2\s*=\s*["']([^"']*)["']""")
-    _GATE_TEMPLATE = re.compile(r"""(["'])([^"']*)\1\s*\+\s*temp\s*\+\s*(["'])([^"']*)\3""")
     _JS_STR = re.compile(r"""(["'])((?:\\.|(?!\1)[^\\\n])*)\1""", re.S)
     _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff]")
 
@@ -434,7 +301,6 @@ class WebFetcher:
         r"|^q$|^wd$|url|name$",
         re.IGNORECASE,
     )
-    _MAX_CAPTCHA_TRIES = 8
 
     _session = None
 
@@ -460,13 +326,13 @@ class WebFetcher:
         return cls._session
 
     @classmethod
-    def fetch(cls, url: str, ask_captcha=None) -> dict:
-        """抓取章节。ask_captcha(image_bytes, message) -> 验证码 / "" 换一张 / None 取消"""
+    def fetch(cls, url: str) -> dict:
+        """抓取章节（纯 HTTP）。需要验证码时会抛错，提示改用浏览器取正文。"""
         # 有书源规则就优先按规则取：很多站点用规则能直接绕开验证码与过渡页
         rule = BookRules.match(url)
         if rule is not None:
             try:
-                return BookRules.fetch(url, rule, ask_captcha)
+                return BookRules.fetch(url, rule)
             except Exception:
                 pass                     # 规则失效绝不连累抓取，退回普通流程
 
@@ -475,14 +341,13 @@ class WebFetcher:
         resp.raise_for_status()
         cls._prune_session_cookies(sess, resp)
 
-        if ask_captcha is not None:
-            try:
-                resp = cls._get_readable(sess, url, resp, ask_captcha)
-            except Exception:
-                flare = cls._flare_page(url)
-                if flare is None:
-                    raise
-                resp = flare
+        try:
+            resp = cls._get_readable(sess, url, resp)
+        except Exception:
+            flare = cls._flare_page(url)
+            if flare is None:
+                raise
+            resp = flare
 
         # 仍然是过渡页 → 最后一次尝试交给 FlareSolverr（真浏览器在别的进程里跑）
         if cls._is_loading(resp):
@@ -547,26 +412,28 @@ class WebFetcher:
         return {"title": title, "content": content, "next_url": next_url}
 
     @classmethod
-    def _get_readable(cls, sess, url, resp, ask_captcha):
-        """拿到可读的正文页；中途该验证就验证，该握手就握手，该刷新就刷新"""
+    def _get_readable(cls, sess, url, resp):
+        """拿到可读的正文页。
+
+        过渡页：先看能不能跟着载入脚本取，取不到就按站点说的刷新几次。
+        需要验证码：直接抛错，让用户改用「浏览器取正文」（真会话、能跑 JS）。
+        """
         retries = 0
         while True:
             if len(cls._peek_content(resp)) >= 200:
                 return resp
             if cls._find_captcha_form(resp, url):
-                resp = cls._pass_captcha(sess, url, ask_captcha, page=resp)
-                continue                  # 重新判定：有正文 / 过渡页 / 其它
+                raise RuntimeError(cls.NEED_BROWSER)
             if not cls._is_loading(resp):
                 return resp
-            # 这种过渡页的正文不在 HTML 里，而是由页面里的一个脚本载入：
-            # 先跟着它取，取不到再按站点说的刷新
+
             src = cls._find_loader_script(resp, url)
             if src:
-                # 每次都允许握手：刷新后的过渡页带的是新的 c2，
-                # 浏览器 reload 后也是拿新 c2 重新算一遍。次数由 LOADING_RETRIES 兜底。
-                followed = cls._follow_loader_script(sess, url, src, resp)
+                followed = cls._follow_loader_script(sess, url, src)
                 if followed is not None:
-                    return followed
+                    resp = followed
+                    continue
+
             if retries >= cls.LOADING_RETRIES:
                 raise RuntimeError(cls.LOADING_GIVEUP)
             retries += 1
@@ -601,33 +468,17 @@ class WebFetcher:
         return None
 
     @classmethod
-    def _follow_loader_script(cls, sess, page_url, src, page_resp=None, allow_gate=True):
-        """跟着载入正文的脚本取正文。两种形态都支持：
+    def _follow_loader_script(cls, sess, page_url, src):
+        """跟着载入正文的脚本取正文：脚本里直接写着正文时抠出来。
 
-        - 脚本里直接写着正文 → 抠字符串（_extract_from_loader_js）
-        - 脚本是个 Ajax 握手 → 走完握手，再重新请求页面（_pass_ajax_gate）
-        都取不到返回 None（脚本原文会留在诊断日志里）。
+        （Ajax 握手那类站点已交给浏览器取正文处理，这里不再复现协议）
         """
         js_resp = sess.get(src, headers={**cls._SCRIPT, "Referer": page_url}, timeout=15)
         js_resp.raise_for_status()
-        js = cls._decode(js_resp)
-
-        html_text = cls._extract_from_loader_js(js)
-        if html_text is not None:
-            return _HtmlResponse(html_text, page_url)
-
-        if allow_gate and page_resp is not None and cls._pass_ajax_gate(sess, page_url, page_resp, js):
-            # 立刻按浏览器 reload 的方式重取，中间不插入等待：
-            # 服务器把「已校验」记在会话里，拖久了会话/连接可能已经换到别的后端
-            resp = sess.get(page_url, timeout=15,
-                            headers={**cls._RELOAD, "Referer": page_url})
-            resp.raise_for_status()
-            cls._prune_session_cookies(sess, resp)
-            # 只有真拿到正文才算成功：拿回来还是过渡页要交回上层继续重试，
-            # 不能把它当正文返回（否则界面会显示「内容正在载入」当成一章内容）
-            if len(cls._peek_content(resp)) >= 200 or not cls._is_loading(resp):
-                return resp
-        return None
+        html_text = cls._extract_from_loader_js(cls._decode(js_resp))
+        if html_text is None:
+            return None
+        return _HtmlResponse(html_text, page_url)
 
     @staticmethod
     def _set_cookie_list(resp):
@@ -785,40 +636,6 @@ class WebFetcher:
             pass
 
     @classmethod
-    def _pass_ajax_gate(cls, sess, page_url, page_resp, js):
-        """走完 Ajax 握手：算 MD5 → 请求握手地址 → 响应以 ok 开头就算通过。
-
-        这类站点的过渡页正文既不在 HTML 也不在脚本里，而是要求先访问一个由
-        md5(c2) 拼出来的地址，服务器记下「这次会话已完成校验」，再重新请求页面才给正文。
-        脚本里的写法（实见）：
-            Ajax.open("GET", ajax(c2), false);   // ajax() 返回 "/前缀/" + md5 + "/后缀/"
-            响应 split(",")[0] == "ok" → location.reload(true)
-        """
-        try:
-            page_html = cls._decode(page_resp)
-        except Exception:
-            page_html = ""
-        m = cls._C2.search(page_html) or cls._C2.search(js)
-        t = cls._GATE_TEMPLATE.search(js)
-        if not m or not t:
-            return False
-        c2 = m.group(1)
-        try:
-            # c2 是十六进制 ASCII，charCodeAt 与 latin-1 字节一致
-            digest = hashlib.md5(c2.encode("latin-1", "ignore")).hexdigest()
-        except Exception:
-            return False
-        target = urljoin(page_url, t.group(2) + digest + t.group(4))
-        try:
-            r = sess.get(target, headers={**cls._SCRIPT, "Referer": page_url}, timeout=15)
-        except requests.RequestException:
-            return False
-        if r.status_code != 200:
-            return False
-        text = cls._decode(r).strip().lstrip("\ufeff")
-        return text[:2].lower() == "ok"
-
-    @classmethod
     def _extract_from_loader_js(cls, js):
         """从载入正文的脚本里把正文 HTML 抠出来。
 
@@ -962,65 +779,6 @@ class WebFetcher:
     def _peek_content(cls, resp) -> str:
         """只读预估正文长度（_extract_content 会裁剪 soup，所以每次新解析）"""
         return cls._extract_content(BeautifulSoup(cls._decode(resp), "lxml"))
-
-    @classmethod
-    def _pass_captcha(cls, sess, url: str, ask_captcha, page=None):
-        """走完验证码流程，返回已通过验证的响应。
-
-        每一轮都照浏览器的做法来：取页面 → 取图 → 提交；
-        答错或点「换一张」就重新取页面（有的网站每次加载会换令牌）。
-        page：调用方已经取到的验证码页，省一次重复请求。
-        """
-        message = "该网站需要输入验证码才能阅读"
-        for _ in range(cls._MAX_CAPTCHA_TRIES):
-            if page is None:
-                page = sess.get(url, timeout=15)
-                page.raise_for_status()
-            form = cls._find_captcha_form(page, url)
-            if form is None:
-                return page            # 已不再是验证码页
-
-            img_url = form["img_url"]
-            try:
-                img = sess.get(img_url, headers={**cls._IMG, "Referer": url}, timeout=15)
-                cls._prune_session_cookies(sess, img)
-                data = img.content if img.ok else b""
-            except requests.RequestException:
-                data = b""
-
-            code = ask_captcha(data, message)
-            if code is None:
-                raise CaptchaCancelled("已取消验证码")
-            if not code:                # 换一张
-                page = None
-                continue
-
-            page = cls._submit(sess, url, form, code)
-            page.raise_for_status()
-            cls._prune_session_cookies(sess, page)
-            if len(cls._peek_content(page)) >= 200:
-                return page
-            if cls._find_captcha_form(page, url) is None:
-                return page            # 验证码页已经没有了：有正文、过渡页或别的，交给 _get_readable 判定
-            page = None
-            message = "验证码不对，已换了一张，请重新输入"
-        raise RuntimeError("验证码连续错误，请重新抓取")
-
-    @classmethod
-    def _submit(cls, sess, url: str, form, code: str):
-        fields = list(form["fields"]) + [(form["code_name"], code)]
-        try:
-            body = urlencode(fields, encoding=form["charset"])
-        except (LookupError, UnicodeEncodeError):
-            body = urlencode(fields, encoding="utf-8")
-        parts = urlparse(url)
-        headers = dict(cls._SUBMIT)
-        headers.update({"Referer": url, "Origin": f"{parts.scheme}://{parts.netloc}"})
-        if form["method"] == "post":
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-            return sess.post(form["action"], data=body, headers=headers, timeout=15)
-        joiner = "&" if "?" in form["action"] else "?"
-        return sess.get(form["action"] + joiner + body, headers=headers, timeout=15)
 
     @classmethod
     def _find_captcha_form(cls, resp, base_url: str):
@@ -1529,7 +1287,7 @@ class BookRules:
 
     # ── 主流程 ──
     @classmethod
-    def fetch(cls, url, rule, ask_captcha=None):
+    def fetch(cls, url, rule):
         """按规则抓一章，返回 {title, content, next_url}；失败抛异常由上层决定兜底"""
         import requests as _rq
         sess = getattr(cls, "_session", None)
@@ -2806,7 +2564,7 @@ class ReaderApp:
 
         def _do():
             try:
-                result = WebFetcher.fetch(url, ask_captcha=self._ask_captcha)
+                result = WebFetcher.fetch(url)
                 self.root.after(0, lambda: self._on_fetch_done(url, result, append=True))
             except Exception as err:
                 msg = str(err)
@@ -3815,43 +3573,6 @@ class ReaderApp:
         self.text.yview_moveto(0)
         self._schedule_save(600)
 
-    # ────────────────────────────────────
-    #             网页抓取
-    # ────────────────────────────────────
-    def _ask_captcha(self, image_bytes, message):
-        """抓取线程调用：切到主线程弹验证码框，阻塞到用户作答。
-
-        返回输入的验证码；"" 表示换一张；None 表示取消。
-        """
-        result = {"code": None}
-        done = threading.Event()
-
-        def _finish(code):
-            if not done.is_set():
-                result["code"] = code
-                done.set()
-
-        def _show():
-            if self._exiting:
-                _finish(None)
-                return
-            self._dialog_open = True
-            self._sync_input_layer(False)
-            try:
-                CaptchaDialog(self.root, image_bytes, message, on_done=_finish,
-                              on_close=lambda: setattr(self, "_dialog_open", False))
-            except tk.TclError:
-                self._dialog_open = False
-                _finish(None)
-
-        try:
-            self.root.after(0, _show)
-        except (RuntimeError, tk.TclError):
-            # 主线程已不在事件循环里（程序正在退出）：按取消处理，别让抓取线程卡死
-            return None
-        done.wait()
-        return result["code"]
-
     def _ui_call(self, fn):
         """把回调送到主线程。
 
@@ -3961,6 +3682,10 @@ class ReaderApp:
         self.var_status.set("FlareSolverr：" + (WebFetcher._flare_url_setting or "未启用"))
         self._schedule_save(400)
 
+
+    # ────────────────────────────────────
+    #             网页抓取
+    # ────────────────────────────────────
     def _on_import_cookies(self):
         """把本机浏览器里该站已保存的 Cookie 导入会话。
 
@@ -4050,7 +3775,7 @@ class ReaderApp:
 
         def _do():
             try:
-                result = WebFetcher.fetch(url, ask_captcha=self._ask_captcha)
+                result = WebFetcher.fetch(url)
                 self.root.after(0, lambda: self._on_fetch_done(url, result))
             except Exception as err:
                 msg = str(err)
