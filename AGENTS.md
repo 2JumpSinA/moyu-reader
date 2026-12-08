@@ -65,6 +65,15 @@ python -m venv .venv
   弹窗类测试必须跑在真实 `mainloop()` 里，用 `after` 驱动步骤。
 - 浏览器导出的 HAR 常是脱敏版（Cookie 头被抹掉），不能据此断定网站不依赖 Cookie，
   要实测响应的 `Set-Cookie`。
+- 「内容正在载入，请刷新几次」这类过渡页：`_is_loading`（只对没有正文的页面判定）→ `_get_readable`
+  自动刷新，最多 `LOADING_RETRIES` 次、每次间隔 `LOADING_WAIT_SEC`；验证码提交后遇到过渡页则把表单
+  原样重新提交（浏览器里点「刷新」就是 `location.reload`），被拒就改用普通请求兜底；仍不行抛 `LOADING_GIVEUP`。
+- 请求头按类型区分（`HEADERS` + `_NAV` / `_SUBMIT` / `_IMG`），尽量与浏览器一致。
+  实测现象：同一次验证，浏览器 POST 直接拿到正文，阅读器拿到过渡页，**原因未确认**。
+- 诊断：设 `MOYU_DEBUG_HTTP=<文件>` 后会话换成 `_HttpLogSession`，每个请求 / 响应追加写成一行 JSON
+  （不含 Cookie 的值）。本地的「诊断验证码.bat」就是设好这个变量再跑 `_dev_launch.py`；平时不创建、不写文件。
+- `MOYU_DEV_DRYRUN=1`：启动器只验证链路，不关实例、不启动阅读器（零副作用），用来自测 bat。
+- 两个未确认的点（等诊断数据）：验证通过后是整个会话放行还是每章都要验证；过渡页为什么出现。
 
 ## 约定
 
