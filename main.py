@@ -1507,18 +1507,35 @@ class BookRules:
                         el.decompose()
                 except Exception:
                     continue
-            title = cls._text_of(soup, rule.get("title")) if rule.get("title") else None
-            if isinstance(rule.get("content"), dict):
-                content = cls._apply_regex(text, rule.get("content"))
-            else:
-                content = cls._text_of(soup, rule.get("content")) if rule.get("content") else None
-            if rule.get("next"):
+            spec_title = rule.get("title")
+            if isinstance(spec_title, dict):
+                title = cls._apply_regex(text, spec_title)
+            elif spec_title:
+                title = cls._text_of(soup, spec_title)
+            spec_content = rule.get("content")
+            if isinstance(spec_content, dict):
+                content = cls._apply_regex(text, spec_content)
+            elif spec_content:
+                content = cls._text_of(soup, spec_content)
+            spec_next = rule.get("next")
+            if isinstance(spec_next, dict):
+                nxt = cls._apply_regex(text, spec_next)
+                if nxt:
+                    next_url = urljoin(target, nxt.strip())
+            elif spec_next:
                 try:
-                    el = soup.select_one(rule["next"])
+                    el = soup.select_one(spec_next)
                 except Exception:
                     el = None
                 if el is not None and el.get("href"):
                     next_url = urljoin(target, el["href"].strip())
+            if next_url is None and rule.get("next_text"):
+                # 按链接文字找（「下一章」常和「上一章」在同一个选择器下，只能靠文字区分）
+                want = str(rule["next_text"])
+                for a in soup.find_all("a", href=True):
+                    if want in a.get_text(strip=True):
+                        next_url = urljoin(target, a["href"].strip())
+                        break
             title = title or WebFetcher._extract_title(soup)
             if not content:
                 content = WebFetcher._extract_content(soup)
