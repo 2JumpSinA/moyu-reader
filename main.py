@@ -1543,7 +1543,8 @@ class BookRules:
         content = "\n".join(line.strip() for line in str(content or "").split("\n") if line.strip())
         if len(content) < 30:
             raise RuntimeError("书源规则「%s」没取到正文" % (rule.get("name") or "未命名"))
-        return {"title": (title or "未知标题").strip(), "content": content, "next_url": next_url}
+        return {"title": (title or "未知标题").strip(), "content": content,
+                "next_url": next_url, "via_rule": rule.get("name") or "未命名"}
 
 
 class ReaderApp:
@@ -3451,7 +3452,10 @@ class ReaderApp:
         self.btn_prev.config(state=tk.NORMAL if self.history else tk.DISABLED)
         self.btn_next.config(state=tk.NORMAL if self.next_url else tk.DISABLED)
         self.var_page_info.set("")
-        self.var_status.set(f"已加载: {result['title']}")
+        if result.get("via_rule"):
+            self.var_status.set(f"已按书源规则「{result['via_rule']}」抓取: {result['title']}")
+        else:
+            self.var_status.set(f"已加载: {result['title']}")
 
         # 网页恢复：抓取完成后应用上次的滚动位置
         if self._pending_restore_scroll is not None:
