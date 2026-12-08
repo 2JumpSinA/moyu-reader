@@ -16,7 +16,7 @@ import re
 import threading
 import time
 import tkinter as tk
-from tkinter import colorchooser, filedialog, messagebox
+from tkinter import colorchooser, filedialog, messagebox, simpledialog
 
 import chardet
 import requests
@@ -460,15 +460,79 @@ class WebFetcher:
     @classmethod
     def fetch(cls, url: str, ask_captcha=None) -> dict:
         """抓取章节。ask_captcha(image_bytes, message) -> 验证码 / "" 换一张 / None 取消"""
+        # 有书源规则就优先按规则取：很多站点用规则能直接绕开验证码与过渡页
+        rule = BookRules.match(url)
+        if rule is not None:
+            try:
+                return BookRules.fetch(url, rule, ask_captcha)
+            except Exception:
+                pass                     # 规则失效绝不连累抓取，退回普通流程
+
         sess = cls.session()
         resp = sess.get(url, timeout=15, headers=cls._NAV)
         resp.raise_for_status()
         cls._prune_session_cookies(sess, resp)
 
         if ask_captcha is not None:
-            resp = cls._get_readable(sess, url, resp, ask_captcha)
+            try:
+                resp = cls._get_readable(sess, url, resp, ask_captcha)
+            except Exception:
+                flare = cls._flare_page(url)
+                if flare is None:
+                    raise
+                resp = flare
+
+        # 仍然是过渡页 → 最后一次尝试交给 FlareSolverr（真浏览器在别的进程里跑）
+        if cls._is_loading(resp):
+            flare = cls._flare_page(url)
+            if flare is not None:
+                resp = flare
 
         return cls._parse(resp, url)
+
+    _flare_url_setting = ""
+
+    @classmethod
+    def flare_url(cls):
+        """FlareSolverr 服务地址：优先环境变量，其次设置里配的"""
+        return (os.environ.get("MOYU_FLARESOLVERR") or cls._flare_url_setting or "").strip()
+
+    @classmethod
+    def _flare_page(cls, url):
+        """通过 FlareSolverr 取页面，返回伪响应；没配服务或失败返回 None。
+
+        FlareSolverr 是独立进程（Docker / 单文件），内部用真浏览器处理挑战，
+        把 HTML 和 Cookie 交给调用方——阅读器自己不背浏览器内核。
+        """
+        base = cls.flare_url()
+        if not base:
+            return None
+        try:
+            r = requests.post(base.rstrip("/") + "/v1",
+                              json={"cmd": "request.get", "url": url,
+                                    "maxTimeout": 90000},
+                              timeout=120)
+            data = r.json()
+        except Exception:
+            return None
+        if str(data.get("status", "")).lower() != "ok":
+            return None
+        sol = data.get("solution") or {}
+        html = sol.get("response") or ""
+        if len(html) < 100:
+            return None
+        # 把拿到的 Cookie 灌进会话，后续章节就不用再走浏览器了
+        try:
+            sess = cls.session()
+            host = urlparse(url).netloc
+            for c in sol.get("cookies") or []:
+                if c.get("name"):
+                    sess.cookies.set(c["name"], c.get("value") or "",
+                                     domain=c.get("domain") or host,
+                                     path=c.get("path") or "/")
+        except Exception:
+            pass
+        return _HtmlResponse(html, url)
 
     @classmethod
     def _parse(cls, resp, url):
@@ -1226,6 +1290,245 @@ class TxtBook:
 # ═══════════════════════════════════════════════════════
 #                     阅读器主窗口
 # ═══════════════════════════════════════════════════════
+class BookRules:
+    """书源规则引擎。
+
+    思路来自 legado「阅读」的书源：不把站点写死在代码里，用声明式规则描述
+    「怎么取标题 / 正文 / 下一章」。遇到新站点只需在 rules.json 里加一条。
+
+    规则字段：
+      name      规则名（仅显示）
+      match     域名片段列表，命中即用；以 "re:" 开头则按正则匹配
+      mode      html（默认，CSS 选择器）/ regex（正则）/ api（JSON 接口）
+      url       可选：实际请求地址模板，可用 {book}/{chapter} 占位
+      url_regex 可选：从输入网址里抓 book / chapter（命名分组）
+      headers   可选：额外请求头
+      charset   可选：强制编码
+      remove    html 模式：要删掉的 CSS 选择器列表
+      title/content/next
+                html：CSS 选择器；regex：{"regex": "...", "group": 1}；
+                api：JSON 路径（如 data.content），content 可以是 HTML 片段
+    """
+
+    DEFAULT = {
+        "_help": (
+            "书源规则：遇到新站点，复制下面这条改 match / content 即可。"
+            "match 是域名片段（也支持 re: 开头的正则）；"
+            "mode=html 时 title/content/next 填 CSS 选择器；"
+            "mode=api 时填 JSON 路径（如 data.content），url 用 {book}/{chapter} 占位。"
+        ),
+        "rules": [
+            {
+                "name": "示例（把 domain 改成目标站的域名）",
+                "match": ["example.com"],
+                "mode": "html",
+                "remove": ["header", "footer", ".nav", ".footer", ".menu"],
+                "title": "h1",
+                "content": "#content",
+                "next": "a.next",
+            }
+        ],
+    }
+
+    @staticmethod
+    def path():
+        d = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(d, "moyu-reader", "rules.json")
+
+    @classmethod
+    def ensure_file(cls):
+        """规则文件不存在时写一份带示例的模板，返回路径"""
+        p = cls.path()
+        if not os.path.exists(p):
+            try:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(cls.DEFAULT, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        return p
+
+    @classmethod
+    def load(cls):
+        """读规则；坏文件/坏条目一律跳过，绝不让抓取崩掉"""
+        try:
+            with open(cls.ensure_file(), encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return []
+        rules = data.get("rules") if isinstance(data, dict) else data
+        out = []
+        for r in rules or []:
+            if isinstance(r, dict) and r.get("match"):
+                out.append(r)
+        return out
+
+    @classmethod
+    def match(cls, url):
+        """按域名匹配规则；先匹配到的优先，具体域名建议写在前面"""
+        try:
+            host = urlparse(url).netloc.lower()
+        except Exception:
+            return None
+        if not host:
+            return None
+        for rule in cls.load():
+            for pat in rule.get("match") or []:
+                pat = str(pat).strip()
+                if not pat:
+                    continue
+                if pat.lower().startswith("re:"):
+                    try:
+                        if re.search(pat[3:], host, re.I):
+                            return rule
+                    except re.error:
+                        continue
+                elif pat.lower() in host:
+                    return rule
+        return None
+
+    # ── 取值工具 ──
+    @staticmethod
+    def _json_path(data, path):
+        """按 a.b.0.c 取值；取不到返回 None"""
+        if not path:
+            return None
+        cur = data
+        for part in str(path).split("."):
+            if part == "":
+                continue
+            if isinstance(cur, list):
+                try:
+                    cur = cur[int(part)]
+                    continue
+                except (ValueError, IndexError):
+                    return None
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(part)
+            if cur is None:
+                return None
+        return cur
+
+    @staticmethod
+    def _apply_regex(text, spec):
+        """{"regex": "...", "group": 1} 形式取值"""
+        if not isinstance(spec, dict) or not spec.get("regex"):
+            return None
+        try:
+            m = re.search(spec["regex"], text, re.S)
+        except re.error:
+            return None
+        if not m:
+            return None
+        g = spec.get("group", 1)
+        try:
+            return m.group(g)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _text_of(soup, selector):
+        try:
+            el = soup.select_one(selector)
+        except Exception:
+            return None
+        return el.get_text("\n", strip=True) if el is not None else None
+
+    @classmethod
+    def _expand(cls, template, url, rule):
+        """把 url 模板里的 {book}/{chapter} 用 url_regex 抓到的值填上"""
+        out = str(template)
+        m = re.search(r"\{(book|chapter)\}", out)
+        if not m:
+            return out
+        values = {}
+        pat = rule.get("url_regex")
+        if pat:
+            try:
+                hit = re.search(pat, url)
+            except re.error:
+                hit = None
+            if hit:
+                values = {k: v for k, v in hit.groupdict().items() if v}
+        if not values:
+            # 兜底：从网址里挑出数字段，长的当 book、短的当 chapter
+            nums = re.findall(r"\d+", url)
+            if len(nums) >= 2:
+                values = {"book": nums[0], "chapter": nums[-1]}
+        for k, v in values.items():
+            out = out.replace("{%s}" % k, v)
+        return out
+
+    # ── 主流程 ──
+    @classmethod
+    def fetch(cls, url, rule, ask_captcha=None):
+        """按规则抓一章，返回 {title, content, next_url}；失败抛异常由上层决定兜底"""
+        import requests as _rq
+        sess = getattr(cls, "_session", None)
+        if sess is None:
+            sess = cls._session = _rq.Session()
+            sess.headers.update({"User-Agent": WebFetcher.HEADERS["User-Agent"]})
+        headers = dict(WebFetcher.HEADERS)
+        headers.update({str(k): str(v) for k, v in (rule.get("headers") or {}).items()})
+
+        target = cls._expand(rule.get("url") or url, url, rule)
+        resp = sess.get(target, headers=headers, timeout=15)
+        resp.raise_for_status()
+        if rule.get("charset"):
+            try:
+                text = resp.content.decode(rule["charset"], "replace")
+            except (LookupError, AttributeError):
+                text = resp.text
+        else:
+            text = WebFetcher._decode(resp)
+
+        mode = (rule.get("mode") or "html").lower()
+        title = content = next_url = None
+
+        if mode == "api":
+            data = json.loads(text)
+            title = cls._json_path(data, rule.get("title")) or "未知标题"
+            content = cls._json_path(data, rule.get("content"))
+            nxt = cls._json_path(data, rule.get("next"))
+            if nxt:
+                next_url = urljoin(target, str(nxt))
+        elif mode == "regex":
+            title = cls._apply_regex(text, rule.get("title")) or "未知标题"
+            content = cls._apply_regex(text, rule.get("content"))
+            nxt = cls._apply_regex(text, rule.get("next"))
+            if nxt:
+                next_url = urljoin(target, nxt.strip())
+        else:
+            soup = BeautifulSoup(text, "lxml")
+            for sel in rule.get("remove") or []:
+                try:
+                    for el in soup.select(sel):
+                        el.decompose()
+                except Exception:
+                    continue
+            title = cls._text_of(soup, rule.get("title")) if rule.get("title") else None
+            if isinstance(rule.get("content"), dict):
+                content = cls._apply_regex(text, rule.get("content"))
+            else:
+                content = cls._text_of(soup, rule.get("content")) if rule.get("content") else None
+            if rule.get("next"):
+                try:
+                    el = soup.select_one(rule["next"])
+                except Exception:
+                    el = None
+                if el is not None and el.get("href"):
+                    next_url = urljoin(target, el["href"].strip())
+            title = title or WebFetcher._extract_title(soup)
+            if not content:
+                content = WebFetcher._extract_content(soup)
+
+        content = "\n".join(line.strip() for line in str(content or "").split("\n") if line.strip())
+        if len(content) < 30:
+            raise RuntimeError("书源规则「%s」没取到正文" % (rule.get("name") or "未命名"))
+        return {"title": (title or "未知标题").strip(), "content": content, "next_url": next_url}
+
+
 class ReaderApp:
     # 默认配置
     DEFAULT_FONT_FAMILY = "Microsoft YaHei"
@@ -1622,6 +1925,15 @@ class ReaderApp:
             label="粘贴浏览器 Cookie（导入失败时用这个）",
             command=self._on_paste_cookies,
         )
+
+        # ── 书源规则（遇到读不了的站点，加一条规则就能读）──
+        rule_menu = tk.Menu(self.ctx_menu, tearoff=0, font=("Microsoft YaHei", 10))
+        rule_menu.add_command(label="打开规则文件编辑", command=self._on_open_rules)
+        rule_menu.add_command(label="重新加载规则", command=self._on_reload_rules)
+        rule_menu.add_separator()
+        rule_menu.add_command(label="设置 FlareSolverr 地址（可选兜底）",
+                              command=self._on_set_flare)
+        self.ctx_menu.add_cascade(label="书源规则", menu=rule_menu)
 
         # ── 滚轮速度 ──
         speed_menu = tk.Menu(self.ctx_menu, tearoff=0, font=("Microsoft YaHei", 10))
@@ -2965,6 +3277,36 @@ class ReaderApp:
             except Exception:
                 pass
 
+    def _on_open_rules(self):
+        """打开规则文件（不存在就先写一份带示例的模板）"""
+        path = BookRules.ensure_file()
+        try:
+            os.startfile(path)          # Windows：用默认编辑器打开
+        except Exception:
+            self._show_toast("规则文件在：" + path, ms=8000)
+            return
+        self.var_status.set("已打开书源规则文件，改完点「重新加载规则」")
+
+    def _on_reload_rules(self):
+        rules = BookRules.load()
+        self.var_status.set("已重新加载 %d 条书源规则" % len(rules))
+        self._show_toast("书源规则 %d 条（改完无需重启）" % len(rules), ms=4000)
+
+    def _on_set_flare(self):
+        cur = WebFetcher.flare_url()
+        val = simpledialog.askstring(
+            "FlareSolverr 地址（可留空关闭）",
+            "填 FlareSolverr 服务地址，例如 http://127.0.0.1:8191\n"
+            "它是独立进程，内部用真浏览器处理验证码/挑战，阅读器只是调用它。\n"
+            "留空表示不用。",
+            initialvalue=cur, parent=self.root,
+        )
+        if val is None:
+            return
+        WebFetcher._flare_url_setting = val.strip()
+        self.var_status.set("FlareSolverr：" + (WebFetcher._flare_url_setting or "未启用"))
+        self._schedule_save(400)
+
     def _on_import_cookies(self):
         """把本机浏览器里该站已保存的 Cookie 导入会话。
 
@@ -3309,6 +3651,7 @@ class ReaderApp:
                 "scroll_speed": int(self.var_scroll_speed.get()),
                 "idle_minutes": int(self.var_idle_minutes.get()),
                 "idle_gate": int(self.var_idle_gate.get()),
+                "flaresolverr": WebFetcher.flare_url(),
             },
             "scroll": {"yview": 0.0, "line": "1.0"},
             "window": {"geometry": ""},
@@ -3410,6 +3753,8 @@ class ReaderApp:
                     self.var_idle_minutes.set(max(0, min(120, app["idle_minutes"])))
                 if isinstance(app.get("idle_gate"), int):
                     self.var_idle_gate.set(max(0, min(30, app["idle_gate"])))
+                if isinstance(app.get("flaresolverr"), str):
+                    WebFetcher._flare_url_setting = app["flaresolverr"].strip()
                 if isinstance(app.get("opacity"), int):
                     self._opacity = max(20, min(100, app["opacity"]))
                     self.root.attributes("-alpha", self._opacity / 100.0)

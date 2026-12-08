@@ -116,6 +116,27 @@ c2 在过渡页 HTML 里：`<script>var c2="1dd3fab46de1f80e";</script>`。所�
 - 用旧日志里的 c2 实测握手地址返回 404——c2 与 Cookie 会话绑定，**必须用当次会话的 c2**，
   也就是说这一步只能由「有验证码的真实会话」验证，离线无法构造。
 
+## 书源规则（`BookRules`，A 路线）
+
+站点不写死在代码里：`%APPDATA%\moyu-reader\rules.json` 用声明式规则描述怎么取
+标题 / 正文 / 下一章，遇到新站加一条即可（右键「书源规则 → 打开规则文件编辑 / 重新加载规则」）。
+思路来自 legado「阅读」的书源，字段是简化版。
+
+规则字段：`name` 规则名；`match` 域名片段列表（`re:` 前缀按正则）；`mode`
+（`html` CSS 选择器 / `regex` 正则 / `api` JSON 接口）；`url` 可选地址模板，
+支持 `{book}` `{chapter}`；`url_regex` 从输入网址抓这两个值（命名分组）；
+`headers` 额外请求头；`charset` 强制编码；`remove` html 模式下要删的选择器；
+`title` / `content` / `next` 按模式填 CSS 选择器、`{"regex":..., "group":N}` 或 JSON 路径。
+
+关键约定：
+- `WebFetcher.fetch` **先试规则**，规则抛异常就静默退回普通流程——**坏规则绝不能连累抓取**。
+- 规则文件坏了（非法 JSON / 坏条目）一律跳过，不抛异常。
+- `api` 模式的正文常常是 HTML 片段，取到后按纯文本处理即可。
+- **B 路线兜底**：`WebFetcher._flare_page` 调 FlareSolverr（独立进程里的真浏览器），
+  地址由环境变量 `MOYU_FLARESOLVERR` 或设置里的 `flaresolverr` 给（右键可设）。
+  触发点是「验证码流程失败」或「仍是过渡页」，拿到 HTML 后把其 Cookie 灌进会话，
+  后续章节就能直接请求。
+
 ## 抓取失败不能丢书源
 
 `_on_fetch` 曾在抓取前就 `is_web_mode = True; txt_book = None`，抓取失败后保存下来的 `book` 是空的
