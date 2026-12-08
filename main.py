@@ -2526,7 +2526,7 @@ class ReaderApp:
 
     def _check_top(self):
         """滚动停稳在章顶且仍要向上 → 回到上一章（定位到章末，符合回看习惯）"""
-        if not self._reading_mode:
+        if not (self.is_web_mode or self.txt_book):
             return
         now = time.time()
         if now - getattr(self, "_top_guard_ts", 0) < 1.2:
@@ -2575,8 +2575,8 @@ class ReaderApp:
             self._on_fetch()
 
     def _check_bottom(self):
-        """滚动停稳在章底且仍要向下 → 自动续章"""
-        if self._bottom_consumed or not self._reading_mode:
+        """滚动停稳在章底且仍要向下 → 自动续章（普通模式与阅读模式都生效）"""
+        if self._bottom_consumed:
             return
         if self.text.yview()[1] >= 0.9995:
             self._maybe_continue_reading()
