@@ -241,9 +241,7 @@ class _HttpLogSession(_Session):
                      if getattr(resp, "headers", None) is not None else ""),
             "content_type": (resp.headers.get("Content-Type", "")
                              if getattr(resp, "headers", None) is not None else ""),
-            "body": WebFetcher._decode(resp)[
-                :(120000 if "javascript" in str(getattr(resp, "headers", {}).get("Content-Type", ""))
-                  else 30000)],
+            "body": WebFetcher._decode(resp)[:200000],   # 上限放大：章节页 HTML 可能很长
         }
         with open(self._log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -765,10 +763,42 @@ class WebFetcher:
         t = soup.find("title")
         return t.get_text(strip=True) if t else "未知标题"
 
-    @staticmethod
-    def _extract_content(soup: BeautifulSoup) -> str:
-        for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
+    @classmethod
+    def _strip_link_lines(cls, el):
+        """去掉「整行就是一个链接」的导航行（首页 / 玄幻小说 / 加入书签 / 其他分类…）。
+
+        判据：链接文字几乎等于它父元素的全部文字 → 这一行只为导航存在。
+        正文里的链接通常夹在一段话中间，父元素还有大量其它文字，不会被误删。
+        """
+        for a in el.find_all("a"):
+            text = a.get_text(strip=True)
+            if not text:
+                continue
+            parent = a.parent
+            if parent is None:
+                continue
+            rest = parent.get_text(strip=True).replace(text, "", 1).strip()
+            if len(rest) <= 2:
+                a.decompose()
+
+    @classmethod
+    def _block_score(cls, el):
+        """给一个块元素打分：中文越多越好，链接占比越高越差，段落越多越好"""
+        txt = el.get_text("\n", strip=True)
+        n = len(txt)
+        if n < 80 or n > 200000:
+            return -1.0, ""
+        cjk = len(cls._CJK.findall(txt))
+        link_len = sum(len(a.get_text(strip=True)) for a in el.find_all("a"))
+        link_ratio = min(link_len / max(n, 1), 1.0)
+        paras = sum(1 for line in txt.split("\n") if len(line) >= 15)
+        return cjk * (1.0 - link_ratio) + paras * 10, txt
+
+    @classmethod
+    def _extract_content(cls, soup):
+        for tag in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
             tag.decompose()
+        cls._strip_link_lines(soup)
 
         ids = [
             "content", "chaptercontent", "booktxt", "book_text",
@@ -781,35 +811,42 @@ class WebFetcher:
             "txtnav", "contentbox", "RBGBookDetailcontent",
         ]
 
-        best, best_len = None, 0
-
+        cands = []
         for cid in ids:
             el = soup.find(id=cid)
-            if el:
-                txt = el.get_text("\n", strip=True)
-                if len(txt) > best_len:
-                    best, best_len = txt, len(txt)
+            if el is not None:
+                cands.append(el)
+        for name in classes:
+            cands.extend(soup.find_all(class_=name))
+        # 通用块元素也参与打分：站点正文容器常常不叫上面的名字
+        cands.extend(soup.find_all(["div", "article", "section", "main", "td"])[:400])
 
-        for cls in classes:
-            for el in soup.find_all(class_=cls):
-                txt = el.get_text("\n", strip=True)
-                if len(txt) > best_len:
-                    best, best_len = txt, len(txt)
+        best, best_score = "", -1.0
+        seen = set()
+        for el in cands:
+            key = id(el)
+            if key in seen:
+                continue
+            seen.add(key)
+            score, txt = cls._block_score(el)
+            if score > best_score:
+                best, best_score = txt, score
 
-        if best_len < 200:
+        if len(best) < 200:
             p_text = "\n".join(
                 p.get_text(strip=True)
                 for p in soup.find_all("p")
                 if len(p.get_text(strip=True)) > 10
             )
-            if len(p_text) > best_len:
-                best, best_len = p_text, len(p_text)
+            if len(p_text) > len(best):
+                best = p_text
 
-        if best_len < 100:
+        if len(best) < 100:
             body = soup.find("body")
-            if body:
+            if body is not None:
                 best = body.get_text("\n", strip=True)
 
+        best = "\n".join(line.strip() for line in best.split("\n") if line.strip())
         return best or "未能提取到正文内容，请检查 URL 是否正确。"
 
     @staticmethod
