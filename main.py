@@ -220,6 +220,12 @@ class _HttpLogSession(_Session):
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+def _usable_href(href) -> bool:
+    """能不能当「下一章」地址用：javascript: 和纯 # 都不是"""
+    href = (href or "").strip().lower()
+    return bool(href) and not href.startswith(("javascript:", "#", "void"))
+
+
 class WebFetcher:
     """抓取网页小说内容"""
 
@@ -404,9 +410,10 @@ class WebFetcher:
     @classmethod
     def _parse(cls, resp, url):
         soup = BeautifulSoup(cls._decode(resp), "lxml")
+        # 先取标题和「下一章」：_extract_content 会就地删掉导航块（其中正好有下一章链接）
         title = cls._extract_title(soup)
-        content = cls._extract_content(soup)
         next_url = cls._find_next_link(soup)
+        content = cls._extract_content(soup)
         if next_url:
             next_url = urljoin(url, next_url)
         return {"title": title, "content": content, "next_url": next_url}
@@ -1032,17 +1039,25 @@ class WebFetcher:
 
     @staticmethod
     def _find_next_link(soup: BeautifulSoup) -> str | None:
-        patterns = [
-            re.compile(r"下一[页章节篇]"),
-            re.compile(r"next\s*(page|chapter)", re.IGNORECASE),
-        ]
-        for a in soup.find_all("a", href=True):
-            text = a.get_text(strip=True)
-            for pat in patterns:
-                if pat.search(text):
-                    return a["href"]
-        for a in soup.find_all("a", href=True, id=re.compile(r"next", re.IGNORECASE)):
-            return a["href"]
+        exact = re.compile(r"^(下一[页章节篇]|next\s*(page|chapter)?)$", re.IGNORECASE)
+        start = re.compile(r"^(下一[页章节篇]|next\s*(page|chapter))", re.IGNORECASE)
+        loose = re.compile(r"下一[页章节篇]|next\s*(page|chapter)", re.IGNORECASE)
+        links = [(a, a.get_text(strip=True)) for a in soup.find_all("a", href=True)
+                 if _usable_href(a["href"])]
+        # ① 文字就是「下一章」；② 以它开头（「下一章：标题」）；③ 文字里含有；
+        # ④ 都没有再看 id（很多站把链接文字做成图片）
+        for a, text in links:
+            if exact.match(text):
+                return a["href"]
+        for a, text in links:
+            if start.match(text):
+                return a["href"]
+        for a, text in links:
+            if loose.search(text):
+                return a["href"]
+        for a, text in links:
+            if re.search(r"next", a.get("id") or "", re.IGNORECASE):
+                return a["href"]
         return None
 
 
@@ -1326,12 +1341,6 @@ class BookRules:
                 next_url = urljoin(target, nxt.strip())
         else:
             soup = BeautifulSoup(text, "lxml")
-            for sel in rule.get("remove") or []:
-                try:
-                    for el in soup.select(sel):
-                        el.decompose()
-                except Exception:
-                    continue
             spec_title = rule.get("title")
             if isinstance(spec_title, dict):
                 title = cls._apply_regex(text, spec_title)
@@ -1361,6 +1370,14 @@ class BookRules:
                     if want in a.get_text(strip=True):
                         next_url = urljoin(target, a["href"].strip())
                         break
+
+            # remove 放在取完「下一章」之后：不少站的翻页条（含下一章链接）正是要删的块
+            for sel in rule.get("remove") or []:
+                try:
+                    for el in soup.select(sel):
+                        el.decompose()
+                except Exception:
+                    continue
             title = title or WebFetcher._extract_title(soup)
             if not content:
                 content = WebFetcher._extract_content(soup)
